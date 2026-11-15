@@ -56,3 +56,22 @@ def test_verifier_outcome_can_recover_without_contradictory_votes():
     assert not record.accepted_sources
     assert record.rejected
     assert registry.verified("FLAG{x}") is None
+
+
+def test_conflicting_verdict_prevents_quorum_until_resolved():
+    registry = CandidateRegistry(quorum=2)
+    registry.propose("FLAG{x}", "model-a", evidence=("source-a transcript",))
+    registry.verify("FLAG{x}", "model-a", accepted=True, evidence=("source-a transcript",))
+    registry.verify("FLAG{x}", "model-b", accepted=True, evidence=("source-b replay",))
+    assert registry.verified("FLAG{x}") is not None
+
+    registry.verify("FLAG{x}", "model-c", accepted=False, evidence=("checker rejected exact input",))
+    record = registry.records["FLAG{x}"]
+    assert registry.verified("FLAG{x}") is None
+    assert record.disputed
+    assert registry.snapshot()[0]["verified"] is False
+    assert registry.snapshot()[0]["evidence_by_source"]["model-c"] == ["checker rejected exact input"]
+
+    registry.verify("FLAG{x}", "model-c", accepted=None, evidence=("rejection was inconclusive",))
+    assert registry.verified("FLAG{x}") is record
+    assert not record.disputed

@@ -4,9 +4,18 @@ from types import SimpleNamespace
 
 import click
 import pytest
+from click.testing import CliRunner
 
-from backend.cli import _run_single
+from backend.cli import _run_single, main
 from backend.platforms.models import EnvironmentInfo
+
+
+def test_cli_help_exposes_submission_controls_without_interaction_mode():
+    result = CliRunner().invoke(main, ["--help"])
+    assert result.exit_code == 0
+    assert "--submit" in result.output
+    assert "--no-submit" in result.output
+    assert "--interact-only" not in result.output
 
 
 @pytest.mark.asyncio

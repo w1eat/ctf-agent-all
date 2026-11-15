@@ -55,7 +55,7 @@ def _setup_logging(verbose: bool = False) -> None:
     multiple=True,
     help="Prefer selected challenge categories, e.g. pwn; repeat or comma-separate values.",
 )
-@click.option("--no-submit", is_flag=True, help="Dry run — don't submit flags")
+@click.option("--no-submit", is_flag=True, help="Disable project submission tools")
 @click.option("--submit", is_flag=True, help="Allow flag submission (disabled by default)")
 @click.option("--login", is_flag=True, help="Open headed browser and wait for one manual platform login")
 @click.option("--coordinator-model", default=None, help="Model for coordinator (default: claude-opus-4-6)")
@@ -195,6 +195,8 @@ def main(
             )
         console.print(f"  Max challenges: {max_challenges}")
         console.print(f"  Max preparations: {settings.preparation_concurrency}")
+        submission_mode = "dry run" if no_submit else "enabled"
+        console.print(f"  Submission mode: {submission_mode}")
         console.print(f"  Coordinator full access: {'ENABLED' if settings.coordinator_full_access else 'disabled'}")
         if settings.challenge_types:
             console.print(f"  Challenge types: {', '.join(settings.challenge_types)}")
@@ -272,6 +274,15 @@ async def _run_single(
 
         manager = WriteupManager(settings, default_model_spec=settings.writeup_model_spec or model_specs[0],
                                 cost_tracker=cost_tracker)
+
+        def _print_candidate(flag: str, source: str) -> None:
+            record = swarm.candidate_registry.records.get(flag)
+            evidence = getattr(record, "evidence", []) if record else []
+            detail = f" | evidence: {evidence[0][:500]}" if evidence else ""
+            confirmed = getattr(swarm, "confirmed_flag", None) == flag
+            label = "FLAG FOUND (platform confirmed)" if confirmed else "FLAG CANDIDATE (unverified)"
+            console.print(f"{label}: {flag} [source: {source}]{detail}", markup=False)
+
         swarm = ChallengeSwarm(
             challenge_dir=str(challenge_path),
             meta=meta,
@@ -282,6 +293,11 @@ async def _run_single(
             no_submit=no_submit,
             analysis_gateway=analysis_gateway,
             writeup_manager=manager,
+            on_candidate=_print_candidate,
+            on_candidate_is_user_delivery=True,
+            on_candidate_rejected=lambda flag, source: console.print(
+                f"FLAG CANDIDATE REJECTED: {flag} [source: {source}]", markup=False,
+            ),
         )
         result = await swarm.run()
         if result and result.flag and result.status in (CANDIDATE_FOUND, FLAG_FOUND, VERIFIED):

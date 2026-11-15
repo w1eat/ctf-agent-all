@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import struct
 import tarfile
+import uuid
 import zipfile
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -18,7 +21,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
 
+from backend.android_runtime import AndroidRuntime
 from mcp import ClientSession
 
 logger = logging.getLogger(__name__)
@@ -28,10 +33,31 @@ MAX_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 10_000
 MAX_TOOL_RESULT_CHARS = 50_000
 
+# REA keeps one active native target per server. The gateway binds exposed
+# operations to challenge files and owns native and runtime session lifecycles.
+REA_NATIVE_TOOLS = frozenset({
+    "binary_overview", "list_procedures", "search_procedures", "analyze_function",
+    "procedure_info", "procedure_assembly", "procedure_pseudo_code",
+    "procedure_callers", "procedure_callees", "procedure_references",
+    "list_strings", "search_strings", "xrefs", "read_bytes", "search_bytes",
+    "read_function_instructions", "inspect_native_instruction", "inspect_native_data_type",
+    "get_call_graph", "batch_decompile", "resolve_native_call_targets",
+})
+REA_ANDROID_TOOLS = frozenset({
+    "inspect_android_package", "inspect_android_class", "inspect_android_method",
+    "search_android_classes", "trace_android_references",
+})
+REA_FRIDA_TOOLS = frozenset({
+    "list_frida_devices", "start_frida_session", "load_frida_script",
+    "frida_session_status", "resume_frida_session", "unload_frida_script",
+    "close_frida_session",
+})
+REA_ADB_TOOLS = frozenset({"install_adb_package", "start_adb_app", "read_adb_logcat", "capture_adb_screen"})
+
 BROKER_TOOL_SPECS = [
     {
         "name": "list_analysis_tools",
-        "description": "List ready IDA, JADX, and Kali MCP tools for this challenge, with eligible analysis file IDs.",
+        "description": "List ready IDA, JADX, Kali and REA MCP tools for this challenge, with eligible analysis file IDs.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -41,11 +67,11 @@ BROKER_TOOL_SPECS = [
     },
     {
         "name": "call_analysis_tool",
-        "description": "Call a discovered IDA, JADX, or Kali MCP tool. For IDA/JADX pass the file_id from list_analysis_tools. Put the target MCP tool arguments in arguments.",
+        "description": "Call a discovered IDA, JADX, Kali or REA MCP tool. For IDA/JADX/REA pass the file_id from list_analysis_tools. Put the target MCP tool arguments in arguments.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "server": {"type": "string", "enum": ["ida", "jadx", "kali"]},
+                "server": {"type": "string", "enum": ["ida", "jadx", "kali", "rea", "rea_full", "rea_linux", "android_runtime"]},
                 "tool_name": {"type": "string"},
                 "arguments": {"type": "object", "additionalProperties": True},
                 "file_id": {"type": "string"},
@@ -111,14 +137,25 @@ class SolverMcpGateway:
         if not isinstance(config, dict):
             raise ValueError("Solver MCP config must be a JSON object")
         self.config = config
+        self._android_runtime = AndroidRuntime(config.get("android_runtime"))
         servers = config.get("servers", config)
         if not isinstance(servers, dict):
             raise ValueError("Solver MCP config must contain a 'servers' object")
         self.connections: dict[str, McpConnection] = {}
-        for name in ("ida", "jadx", "kali"):
+        self._full_rea_specs: dict[str, dict[str, Any]] = {}
+        for name in ("ida", "jadx", "kali", "rea"):
             spec = servers.get(name)
-            if isinstance(spec, dict) and spec.get("command"):
+            if name == "rea" and isinstance(spec, dict) and spec.get("url"):
+                raise ValueError("REA requires a private stdio server; shared HTTP targets are not isolated")
+            if isinstance(spec, dict) and (spec.get("command") or spec.get("url")):
                 self.connections[name] = McpConnection(name, spec)
+        if "rea" in self.connections:
+            self._full_rea_specs["rea_full"] = self.connections["rea"].spec
+        linux_spec = servers.get("rea_linux")
+        if isinstance(linux_spec, dict) and linux_spec.get("url"):
+            raise ValueError("Full REA requires private stdio, not a shared HTTP server")
+        if isinstance(linux_spec, dict) and linux_spec.get("command"):
+            self._full_rea_specs["rea_linux"] = linux_spec
 
         self.jadx_gui_spec = config.get("jadx_gui", {})
         self.runtime_root = Path(config.get("runtime_dir", ".runtime/solver-mcp")).expanduser()
@@ -129,6 +166,11 @@ class SolverMcpGateway:
         self.max_archive_entries = int(config.get("max_archive_entries", MAX_ARCHIVE_ENTRIES))
         self.connect_timeout = float(config.get("connect_timeout_seconds", 90))
         self.tool_timeout = float(config.get("tool_timeout_seconds", 300))
+        self.kali_tool_timeout = float(config.get("kali_tool_timeout_seconds", 20))
+        self.kali_timeout_cooldown = float(config.get("kali_timeout_cooldown_seconds", 60))
+        if self.kali_tool_timeout <= 0 or self.kali_timeout_cooldown < 0:
+            raise ValueError("Kali MCP timeouts must be positive, with a non-negative cooldown")
+        self._kali_retry_after = 0.0
         self.jadx_ready_timeout = float(config.get("jadx_ready_timeout_seconds", 180))
         self._ida_preparation_limit = asyncio.Semaphore(max(1, int(config.get("ida_concurrency", 4))))
         self._challenges: dict[str, ChallengeAnalysis] = {}
@@ -139,6 +181,12 @@ class SolverMcpGateway:
         self._jadx_active_file: str = ""
         self._jadx_process: asyncio.subprocess.Process | None = None
         self._started = False
+        self._rea_active: tuple[str, str, str, int] | None = None
+        self._frida_sessions: dict[str, tuple[str, str, int]] = {}
+        self._rea_evidence: dict[tuple[str, str, int], set[str]] = {}
+        self._rea_captures: dict[str, tuple[str, str, Path]] = {}
+        self._full_rea_connections: dict[tuple[str, str, str], McpConnection] = {}
+        self._full_rea_lock = asyncio.Lock()
 
     async def start(self) -> None:
         if self._started:
@@ -146,7 +194,7 @@ class SolverMcpGateway:
         self.runtime_root.mkdir(parents=True, exist_ok=True)
         self._started = True
         await asyncio.gather(
-            *(self._connect(name) for name in ("ida", "kali") if name in self.connections),
+            *(self._connect(name) for name in ("ida", "kali", "rea") if name in self.connections),
             return_exceptions=True,
         )
 
@@ -159,8 +207,17 @@ class SolverMcpGateway:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._stop_jadx_gui()
+        for challenge in {key[0] for key in self._full_rea_connections}:
+            await self._close_full_rea_challenge(challenge)
+        for challenge in {owner[0] for owner in self._frida_sessions.values()}:
+            await self._close_frida_challenge(challenge)
+        await self._android_runtime.close()
         for connection in self.connections.values():
             await self._disconnect(connection)
+        self._rea_active = None
+        self._frida_sessions.clear()
+        self._rea_evidence.clear()
+        self._rea_captures.clear()
         self._started = False
 
     async def _connect(self, name: str) -> bool:
@@ -200,15 +257,23 @@ class SolverMcpGateway:
     ) -> None:
         """Keep each AnyIO stdio context in the same task that entered it."""
         try:
-            command = str(connection.spec["command"])
-            args = [str(arg) for arg in connection.spec.get("args", [])]
-            env = connection.spec.get("env")
-            cwd = connection.spec.get("cwd")
-            params = StdioServerParameters(command=command, args=args, env=env, cwd=cwd)
             async with AsyncExitStack() as stack:
-                read, write = await asyncio.wait_for(
-                    stack.enter_async_context(stdio_client(params)), timeout=self.connect_timeout
-                )
+                if connection.spec.get("url"):
+                    streams = await asyncio.wait_for(
+                        stack.enter_async_context(streamable_http_client(
+                            str(connection.spec["url"]), headers=connection.spec.get("headers")
+                        )), timeout=self.connect_timeout
+                    )
+                    read, write = streams[:2]
+                else:
+                    params = StdioServerParameters(
+                        command=str(connection.spec["command"]),
+                        args=[str(arg) for arg in connection.spec.get("args", [])],
+                        env=connection.spec.get("env"), cwd=connection.spec.get("cwd"),
+                    )
+                    read, write = await asyncio.wait_for(
+                        stack.enter_async_context(stdio_client(params)), timeout=self.connect_timeout
+                    )
                 session = await asyncio.wait_for(
                     stack.enter_async_context(ClientSession(read, write)), timeout=self.connect_timeout
                 )
@@ -297,6 +362,9 @@ class SolverMcpGateway:
             analysis.preparation_task.cancel()
             await asyncio.gather(analysis.preparation_task, return_exceptions=True)
             await self._drop_jadx_lease(challenge)
+        if analysis:
+            await self._close_frida_challenge(challenge)
+            await self._close_full_rea_challenge(challenge)
         work_dir = (self.runtime_root / key).resolve()
         if not work_dir.is_relative_to(self.runtime_root.resolve()):
             raise ValueError("Analysis work directory escaped the configured runtime directory")
@@ -316,6 +384,28 @@ class SolverMcpGateway:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await self._drop_jadx_lease(challenge)
+        await self._close_frida_challenge(challenge)
+        android_owner = self._android_runtime._owner
+        if android_owner and (android_owner == challenge or android_owner.startswith(challenge + "\0")):
+            await self._android_runtime.stop(android_owner)
+        await self._close_full_rea_challenge(challenge)
+        self._rea_evidence = {key: value for key, value in self._rea_evidence.items() if key[0] != challenge}
+        self._rea_captures = {key: value for key, value in self._rea_captures.items() if value[0] != challenge}
+        connection = self.connections.get("rea")
+        if connection:
+            async with connection.call_lock:
+                if self._rea_active and self._rea_active[0] == challenge:
+                    try:
+                        if connection.state == "ready":
+                            result = await asyncio.wait_for(
+                                self._call_raw("rea", "close_binary", {}), self.tool_timeout
+                            )
+                            if self._result_is_error(result):
+                                await self._disconnect(connection)
+                    except Exception:
+                        await self._disconnect(connection)
+                    finally:
+                        self._rea_active = None
 
     async def _drop_jadx_lease(self, challenge: str) -> None:
         analysis = self._challenges.get(challenge)
@@ -449,6 +539,13 @@ class SolverMcpGateway:
             copied.extend(newly_copied)
             pending = [path for path in newly_copied if self._is_archive(path)]
 
+        # Keep each APK intact for JADX and separately expose its DEX/native files
+        # to the binary gateway. Extraction shares the normal archive limits.
+        for apk in [path for path in copied if self._file_kind(path) == "apk"]:
+            copied.extend(self._extract_archive(
+                apk, extracted_root, 0, byte_count, entry_count, apk_analysis_only=True
+            ))
+
         result: list[AnalysisFile] = []
         for path in copied:
             kind = self._file_kind(path)
@@ -480,6 +577,7 @@ class SolverMcpGateway:
         depth: int,
         byte_count: list[int],
         entry_count: list[int],
+        apk_analysis_only: bool = False,
     ) -> list[Path]:
         extracted: list[Path] = []
         base = archive.parent / f"{archive.name}.unpacked-{depth}"
@@ -504,6 +602,11 @@ class SolverMcpGateway:
                         entry_count[0] += 1
                         if entry_count[0] > self.max_archive_entries:
                             raise ValueError("Archive entry limit exceeded")
+                        if apk_analysis_only:
+                            name = member.filename.replace("\\", "/")
+                            if not (re.fullmatch(r"classes\d*\.dex", name)
+                                    or (name.startswith("lib/") and name.endswith(".so"))):
+                                continue
                         destination = destination_for(member.filename)
                         if destination is None:
                             continue
@@ -898,13 +1001,74 @@ class SolverMcpGateway:
             process.kill()
             await process.wait()
 
-    async def list_analysis_tools(self, challenge: str) -> dict[str, Any]:
+    async def list_analysis_tools(self, challenge: str, workspace_dir: str = "") -> dict[str, Any]:
         analysis = self._challenges.get(challenge)
         if not analysis:
             return {"challenge": challenge, "tools": [], "status": self.analysis_status(challenge)}
         result: list[dict[str, Any]] = []
+        apk_ids = [item.file_id for item in analysis.files.values() if item.kind == "apk"]
+        if apk_ids and self._android_runtime.config:
+            for name, description in (
+                ("start_android_runtime", "Start the configured isolated Android emulator and Frida server on demand."),
+                ("stop_android_runtime", "Stop only the Android emulator owned by this challenge."),
+            ):
+                result.append({"server": "android_runtime", "name": name, "description": description,
+                               "file_ids": apk_ids, "input_schema": {"type": "object", "properties": {},
+                                                                        "additionalProperties": False}})
         for server_name, connection in self.connections.items():
             if connection.state != "ready":
+                continue
+            if server_name == "rea":
+                for name, tool in connection.tools.items():
+                    kind = "binary" if name in REA_NATIVE_TOOLS else "apk" if name in REA_ANDROID_TOOLS | REA_FRIDA_TOOLS | REA_ADB_TOOLS else "either" if name == "inspect_analysis_view" else ""
+                    eligible = [item for item in analysis.files.values() if item.kind == kind or (kind == "either" and item.kind in {"apk", "binary"})]
+                    if not kind or not eligible:
+                        continue
+                    public_tool = dict(tool)
+                    schema = dict(public_tool.get("input_schema") or {})
+                    properties = dict(schema.get("properties") or {})
+                    for field in (("document",) if name in REA_FRIDA_TOOLS else ("path", "document")):
+                        properties.pop(field, None)
+                    if name == "load_frida_script":
+                        properties.pop("path", None)
+                        properties["source_kind"] = {"type": "string", "enum": ["inline"]}
+                        schema["required"] = ["session_id", "source_kind", "source"]
+                    if name == "start_frida_session":
+                        for field in ("pid", "remote", "argv"):
+                            properties.pop(field, None)
+                        schema["required"] = ["mode", "device_id", "program"]
+                        public_tool["description"] = (
+                            "Attach to or spawn the installed challenge APK on an Android emulator. "
+                            "Supply its Android package name as program in both modes; the gateway validates "
+                            "the installed APK SHA-256 and chooses the PID for attach."
+                        )
+                    if name == "list_frida_devices":
+                        properties.pop("remote", None)
+                    if name == "install_adb_package":
+                        properties.pop("apk_path", None)
+                        properties.pop("replace", None)
+                        schema["required"] = ["serial"]
+                    if name == "capture_adb_screen":
+                        properties.pop("output_directory", None)
+                        schema["required"] = ["serial", "package"]
+                        properties["package"] = {"type": "string", "description": "Installed challenge package name"}
+                    if name == "read_adb_logcat":
+                        properties.pop("pid", None)
+                        properties["package"] = {"type": "string", "description": "Running challenge package name"}
+                        schema["required"] = ["serial", "package"]
+                    schema["properties"] = properties
+                    if isinstance(schema.get("required"), list):
+                        schema["required"] = [field for field in schema["required"] if field not in {"path", "document"}]
+                    public_tool["input_schema"] = schema
+                    result.append({"server": "rea", **public_tool,
+                                   "file_ids": [item.file_id for item in eligible]})
+                apk_ids = [item.file_id for item in analysis.files.values() if item.kind == "apk"]
+                if apk_ids and "capture_adb_screen" in connection.tools:
+                    result.append({"server": "rea", "name": "read_capture_chunk", "file_ids": apk_ids,
+                                   "description": "Read a captured screenshot in base64 chunks for transfer into the solver workspace.",
+                                   "input_schema": {"type": "object", "properties": {
+                                       "capture_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+                                       "required": ["capture_id"]}})
                 continue
             eligible = [
                 item for item in analysis.files.values()
@@ -934,7 +1098,59 @@ class SolverMcpGateway:
                         "file_ids": [item.file_id for item in eligible] if server_name != "kali" else [],
                     }
                 )
-        return {"challenge": challenge, "tools": result, "status": self.analysis_status(challenge)}
+        full_servers = {}
+        if workspace_dir:
+            for name in self._full_rea_specs:
+                try:
+                    connection = await self._full_rea_connect(challenge, workspace_dir, name)
+                except (OSError, ValueError) as exc:
+                    full_servers[name] = {"state": "unavailable", "error": str(exc)}
+                    continue
+                full_servers[name] = {"state": connection.state, "error": connection.error}
+                if connection.state == "ready":
+                    full_servers[name]["tool_names"] = sorted(connection.tools)
+                    full_servers[name]["tool_count"] = len(connection.tools)
+                    result.append({"server": name, "name": "describe_tool", "description": "Get the full input schema and description for one REA tool.", "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}})
+        return {"challenge": challenge, "tools": result, "status": self.analysis_status(challenge), "full_rea_servers": full_servers}
+
+    async def _call_kali_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Bound the whole Kali call and never replay a possibly executed operation."""
+        connection = self.connections.get("kali")
+        if not connection or connection.state != "ready":
+            return {"ok": False, "error": "MCP server 'kali' is unavailable; use an available local or container tool."}
+        if tool_name not in connection.tools:
+            return {"ok": False, "error": f"Unknown MCP tool kali.{tool_name}"}
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._kali_retry_after:
+            return {
+                "ok": False, "error": "Kali MCP is cooling down after a timeout; use an available local or container tool. Check the earlier operation's outcome before any retry.",
+                "timeout_cooldown": True,
+            }
+        started = False
+        try:
+            async with asyncio.timeout(self.kali_tool_timeout):
+                async with connection.call_lock:
+                    if loop.time() < self._kali_retry_after:
+                        return {
+                            "ok": False, "timeout_cooldown": True,
+                            "error": "Kali MCP is cooling down after a timeout; check the previous outcome before retrying.",
+                        }
+                    started = True
+                    result = await self._call_raw("kali", tool_name, dict(arguments))
+            if self._result_is_error(result):
+                return {"ok": False, "error": self._result_text(result)[:1000] or "MCP tool returned an error"}
+            return {"ok": True, "result": self._bounded_data(self._result_data(result)),
+                    "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS]}
+        except TimeoutError:
+            if started:
+                self._kali_retry_after = loop.time() + self.kali_timeout_cooldown
+            return {
+                "ok": False, "timed_out": True, "outcome": "unknown" if started else "not_started",
+                "error": ("Kali MCP timed out. The remote operation may still be running; inspect its outcome "
+                          "before retrying. Use an available local or container tool for independent work."),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     async def call_analysis_tool(
         self,
@@ -943,7 +1159,44 @@ class SolverMcpGateway:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         file_id: str = "",
+        workspace_dir: str = "",
     ) -> dict[str, Any]:
+        if server == "kali":
+            return await self._call_kali_tool(tool_name, arguments or {})
+        if server == "android_runtime":
+            analysis = self._challenges.get(challenge)
+            item = analysis.files.get(file_id) if analysis else None
+            if not self._android_runtime.config or not item or item.kind != "apk":
+                return {"ok": False, "error": "Configured Android runtime and this challenge's APK file_id are required"}
+            if arguments:
+                return {"ok": False, "error": "Android runtime tools do not accept arguments"}
+            owner = f"{challenge}\0{workspace_dir}" if workspace_dir else challenge
+            try:
+                if tool_name == "start_android_runtime":
+                    if not item.path.is_file() or self._sha256(item.path) != item.sha256:
+                        raise ValueError("Analysis file changed after registration")
+                    result = await self._android_runtime.start(owner)
+                elif tool_name == "stop_android_runtime":
+                    if (self._android_runtime._owner == owner
+                            and any(session_owner[0] == challenge for session_owner in self._frida_sessions.values())):
+                        raise RuntimeError("Close the challenge's active Frida sessions before stopping its Android runtime")
+                    result = await self._android_runtime.stop(owner)
+                else:
+                    raise ValueError("Unknown Android runtime tool")
+                return {"ok": True, "result": result}
+            except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        if server in {"rea_full", "rea_linux"}:
+            return await self._call_full_rea(challenge, workspace_dir, server, tool_name, arguments or {})
+        if server == "rea":
+            if tool_name in REA_ADB_TOOLS or tool_name == "read_capture_chunk":
+                return await self._call_rea_adb(challenge, tool_name, arguments or {}, file_id)
+            if tool_name == "inspect_analysis_view":
+                return await self._call_rea_view(challenge, arguments or {}, file_id)
+            if tool_name in REA_FRIDA_TOOLS:
+                return await self._call_rea_frida(challenge, tool_name, arguments or {}, file_id)
+            return await self._call_rea(challenge, tool_name, arguments or {}, file_id)
         connection = self.connections.get(server)
         if server == "ida" and tool_name in {"idb_open", "idb_list"}:
             return {"ok": False, "error": "IDA session management is reserved for the gateway."}
@@ -1030,6 +1283,423 @@ class SolverMcpGateway:
                             exc = retry_exc
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    async def _close_full_rea_challenge(self, challenge: str) -> None:
+        async with self._full_rea_lock:
+            owned = [self._full_rea_connections.pop(key) for key in list(self._full_rea_connections) if key[0] == challenge]
+        for connection in owned:
+            async with connection.call_lock:
+                await self._disconnect(connection)
+
+    async def _full_rea_connect(self, challenge: str, workspace_dir: str, server: str) -> McpConnection:
+        if challenge not in self._challenges or not workspace_dir or server not in self._full_rea_specs:
+            raise ValueError("Full REA requires a registered challenge, solver workspace and configured server")
+        workspace = str(Path(workspace_dir).resolve())
+        if not Path(workspace).is_dir():
+            raise ValueError("Solver workspace does not exist")
+        key = (challenge, workspace, server)
+        async with self._full_rea_lock:
+            connection = self._full_rea_connections.get(key)
+            if connection is None:
+                connection = McpConnection(server, self._full_rea_specs[server])
+                self._full_rea_connections[key] = connection
+            async with connection.lock:
+                if connection.state == "ready" and connection.session:
+                    return connection
+                if connection.owner_task is None or connection.owner_task.done():
+                    connection.state = "starting"
+                    connection.stop_event = asyncio.Event()
+                    connection.ready_future = asyncio.get_running_loop().create_future()
+                    connection.owner_task = asyncio.create_task(
+                        self._connection_owner(connection, connection.stop_event, connection.ready_future),
+                        name=f"solver-{server}-{hashlib.sha256(workspace.encode()).hexdigest()[:12]}",
+                    )
+                ready = connection.ready_future
+        if ready is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(ready), self.connect_timeout)
+            except TimeoutError:
+                connection.error = f"{server} startup timed out"
+        return connection
+
+    @staticmethod
+    def _full_rea_path_map(value: Any, roots: list[tuple[str, str]], *, to_backend: bool) -> Any:
+        if isinstance(value, dict):
+            return {k: SolverMcpGateway._full_rea_path_map(v, roots, to_backend=to_backend) for k, v in value.items()}
+        if isinstance(value, list):
+            return [SolverMcpGateway._full_rea_path_map(v, roots, to_backend=to_backend) for v in value]
+        if not isinstance(value, str):
+            return value
+        for virtual, backend in roots:
+            source, target = (virtual, backend) if to_backend else (backend, virtual)
+            normalized = value.replace("\\", "/")
+            source_norm = source.replace("\\", "/").rstrip("/")
+            if normalized.casefold() == source_norm.casefold() or normalized.casefold().startswith(source_norm.casefold() + "/"):
+                suffix = normalized[len(source_norm):].lstrip("/")
+                if any(part == ".." for part in suffix.split("/")):
+                    raise ValueError("A mapped path cannot escape its solver workspace")
+                return target.rstrip("/\\") + (("/" + suffix) if suffix else "")
+        return value
+
+    async def _call_full_rea(self, challenge: str, workspace_dir: str, server: str, tool_name: str,
+                             arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            connection = await self._full_rea_connect(challenge, workspace_dir, server)
+            if connection.state != "ready" or connection.session is None:
+                return {"ok": False, "error": connection.error or f"{server} unavailable"}
+            if tool_name == "describe_tool":
+                tool = connection.tools.get(arguments.get("name"))
+                return {"ok": True, "result": tool} if tool else {"ok": False, "error": "Unknown REA tool"}
+            if tool_name not in connection.tools:
+                return {"ok": False, "error": "Unknown REA tool"}
+            analysis = self._challenges[challenge]
+            workspace = str(Path(workspace_dir).resolve())
+            distfiles = str((analysis.challenge_dir / "distfiles").resolve())
+            if server == "rea_linux" and os.name == "nt":
+                def wsl_path(path: str) -> str:
+                    match = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
+                    if not match:
+                        raise ValueError("REA Linux requires solver files on a mounted Windows drive")
+                    return "/mnt/" + match.group(1).lower() + "/" + match.group(2).replace("\\", "/")
+                workspace, distfiles = wsl_path(workspace), wsl_path(distfiles)
+            roots = [("/challenge/workspace", workspace), ("/challenge/distfiles", distfiles)]
+            translated = self._full_rea_path_map(arguments, roots, to_backend=True)
+            async with connection.call_lock:
+                if connection.state != "ready" or connection.session is None:
+                    return {"ok": False, "error": "REA session is unavailable"}
+                try:
+                    result = await asyncio.wait_for(connection.session.call_tool(tool_name, translated), self.tool_timeout)
+                except (Exception, asyncio.CancelledError):
+                    await self._disconnect(connection)
+                    raise
+                data = self._full_rea_path_map(self._result_data(result), roots, to_backend=False)
+                media = []
+                for block in getattr(result, "content", []):
+                    if getattr(block, "type", "text") != "text" and hasattr(block, "model_dump"):
+                        media.append(block.model_dump(mode="json", by_alias=True, exclude_none=True))
+                if media:
+                    data = {"result": data, "content": media}
+                serialized = json.dumps(data, ensure_ascii=False, default=str)
+                if len(serialized) > MAX_TOOL_RESULT_CHARS:
+                    workspace_root = Path(workspace_dir).resolve()
+                    output_dir = workspace_root / ".rea-results"
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    if not output_dir.resolve().is_relative_to(workspace_root):
+                        raise ValueError("REA output directory escaped the solver workspace")
+                    output_path = output_dir / f"{uuid.uuid4().hex}.json"
+                    output_path.write_text(serialized, encoding="utf-8")
+                    bounded = self._bounded_data(data)
+                    bounded["result_artifact"] = "/challenge/workspace/.rea-results/" + output_path.name
+                else:
+                    bounded = data
+                if self._result_is_error(result):
+                    return {"ok": False, "error": bounded}
+                return {"ok": True, "result": bounded}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def _adb(self, device: str, *args: str) -> str:
+        spec = self.connections["rea"].spec
+        adb = spec.get("env", {}).get("REA_ADB_PATH", "adb")
+        process = await asyncio.create_subprocess_exec(
+            adb, "-s", device, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+        except BaseException:
+            if process.returncode is None:
+                process.kill()
+                await process.communicate()
+            raise
+        if process.returncode:
+            raise RuntimeError(stderr.decode(errors="replace")[:500] or "adb command failed")
+        return stdout.decode(errors="replace").strip()
+
+    async def _close_frida_challenge(self, challenge: str) -> None:
+        connection = self.connections.get("rea")
+        if not connection:
+            return
+        async with connection.call_lock:
+            for session_id, owner in list(self._frida_sessions.items()):
+                if owner[0] != challenge:
+                    continue
+                try:
+                    if connection.state == "ready" and owner[2] == connection.generation:
+                        result = await asyncio.wait_for(
+                            self._call_raw("rea", "close_frida_session", {"session_id": session_id}),
+                            self.tool_timeout,
+                        )
+                        if self._result_is_error(result):
+                            logger.warning("Failed to close Frida session %s", session_id)
+                except Exception:
+                    logger.exception("Failed to close Frida session %s", session_id)
+                finally:
+                    self._frida_sessions.pop(session_id, None)
+
+    def _remember_rea_evidence(self, challenge: str, file_id: str, generation: int, data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        ids = self._rea_evidence.setdefault((challenge, file_id, generation), set())
+        for record in (data, data.get("result"), data.get("normalized_result"), data.get("error")):
+            if isinstance(record, dict):
+                for key in ("evidence_id", "parent_evidence_id"):
+                    if isinstance(record.get(key), str):
+                        ids.add(record[key])
+
+    async def _call_rea_view(self, challenge: str, arguments: dict[str, Any], file_id: str) -> dict[str, Any]:
+        analysis = self._challenges.get(challenge)
+        item = analysis.files.get(file_id) if analysis else None
+        connection = self.connections.get("rea")
+        if not item or item.kind not in {"apk", "binary"} or not connection or connection.state != "ready":
+            return {"ok": False, "error": "Unknown file or unavailable REA connection"}
+        source = arguments.get("source")
+        async with connection.call_lock:
+            if not isinstance(source, dict) or source.get("kind") != "retained-evidence" or source.get("evidence_id") not in self._rea_evidence.get((challenge, file_id, connection.generation), set()):
+                return {"ok": False, "error": "Evidence is not owned by this challenge and file"}
+            try:
+                result = await asyncio.wait_for(self._call_raw("rea", "inspect_analysis_view", arguments), self.tool_timeout)
+                data = self._result_data(result)
+                self._remember_rea_evidence(challenge, file_id, connection.generation, data)
+                if self._result_is_error(result):
+                    return {"ok": False, "error": self._result_text(result)[:1000]}
+                return {"ok": True, "result": self._bounded_data(data), "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS]}
+            except Exception as exc:
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def _call_rea_adb(self, challenge: str, tool_name: str, arguments: dict[str, Any], file_id: str) -> dict[str, Any]:
+        analysis = self._challenges.get(challenge)
+        item = analysis.files.get(file_id) if analysis else None
+        connection = self.connections.get("rea")
+        if not item or item.kind != "apk" or not connection or connection.state != "ready":
+            return {"ok": False, "error": "Unknown APK or unavailable REA connection"}
+        async with connection.call_lock:
+            try:
+                if self._challenges.get(challenge) is not analysis or analysis.files.get(file_id) is not item:
+                    raise ValueError("Challenge analysis changed")
+                if tool_name == "read_capture_chunk":
+                    capture = self._rea_captures.get(arguments.get("capture_id"))
+                    offset = arguments.get("offset", 0)
+                    if not capture or capture[:2] != (challenge, file_id) or not isinstance(offset, int) or offset < 0:
+                        raise ValueError("Unknown screenshot or invalid offset")
+                    with capture[2].open("rb") as stream:
+                        stream.seek(offset)
+                        chunk = stream.read(16384)
+                        total = stream.seek(0, 2)
+                    return {"ok": True, "result": {"offset": offset, "data_base64": base64.b64encode(chunk).decode(), "next_offset": offset + len(chunk), "total_bytes": total}}
+                if tool_name not in connection.tools:
+                    raise ValueError("REA ADB tool unavailable")
+                if not item.path.is_file() or self._sha256(item.path) != item.sha256:
+                    raise ValueError("Analysis file changed")
+                serial = arguments.get("serial")
+                if not isinstance(serial, str) or not re.fullmatch(r"emulator-\d+", serial):
+                    raise ValueError("Select an Android emulator serial")
+                args: dict[str, Any] = {"serial": serial}
+                capture_dir = None
+                if tool_name == "install_adb_package":
+                    args.update({"apk_path": str(item.path), "replace": False})
+                else:
+                    package = arguments.get("package")
+                    if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+                        raise ValueError("A valid Android package is required")
+                    paths = (await self._adb(serial, "shell", "pm", "path", package)).splitlines()
+                    if len(paths) != 1 or not paths[0].startswith("package:"):
+                        raise ValueError("Expected exactly one installed APK")
+                    path = paths[0][8:]
+                    if not re.fullmatch(r"/data/app/[A-Za-z0-9_./~+=-]+/base\.apk", path):
+                        raise ValueError("Unexpected installed APK path")
+                    digest = (await self._adb(serial, "shell", "sha256sum", path)).split()
+                    if not digest or digest[0].lower() != item.sha256:
+                        raise ValueError("Installed APK digest does not match challenge")
+                    if tool_name == "start_adb_app":
+                        args["package"] = package
+                    elif tool_name == "read_adb_logcat":
+                        pids = (await self._adb(serial, "shell", "pidof", package)).split()
+                        if len(pids) != 1 or not pids[0].isdigit():
+                            raise ValueError("Expected exactly one running package process")
+                        args.update({"pid": int(pids[0]), "buffer": arguments.get("buffer", "main"), "count": arguments.get("count", 100)})
+                    else:
+                        capture_dir = analysis.work_dir / "captures" / uuid.uuid4().hex
+                        capture_dir.mkdir(parents=True, exist_ok=False)
+                        args["output_directory"] = str(capture_dir.resolve())
+                result = await asyncio.wait_for(self._call_raw("rea", tool_name, args), self.tool_timeout)
+                data = self._result_data(result)
+                self._remember_rea_evidence(challenge, file_id, connection.generation, data)
+                if self._result_is_error(result):
+                    return {"ok": False, "error": self._result_text(result)[:1000]}
+                if capture_dir:
+                    normalized = data.get("normalized_result", {}) if isinstance(data, dict) else {}
+                    captured = Path(normalized.get("local_path", "")).resolve()
+                    if not captured.is_file() or not captured.is_relative_to(capture_dir.resolve()):
+                        raise ValueError("REA returned an invalid screenshot path")
+                    capture_id = uuid.uuid4().hex
+                    self._rea_captures[capture_id] = (challenge, file_id, captured)
+                    return {"ok": True, "result": {"capture_id": capture_id, "bytes": captured.stat().st_size, "sha256": self._sha256(captured), "width": normalized.get("width"), "height": normalized.get("height"), "note": "Use read_capture_chunk to copy the PNG to the solver workspace."}}
+                return {"ok": True, "result": self._bounded_data(data), "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS]}
+            except Exception as exc:
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def _call_rea_frida(self, challenge: str, tool_name: str, arguments: dict[str, Any],
+                              file_id: str) -> dict[str, Any]:
+        analysis = self._challenges.get(challenge)
+        item = analysis.files.get(file_id) if analysis else None
+        if not item or item.kind != "apk":
+            return {"ok": False, "error": "Unknown or incompatible analysis file_id"}
+        connection = self.connections.get("rea")
+        if connection and connection.state != "ready" and (connection.spec.get("command") or connection.spec.get("url")):
+            await self._connect("rea")
+        if not connection or connection.state != "ready" or tool_name not in connection.tools:
+            return {"ok": False, "error": "REA Frida tool is unavailable"}
+        args = dict(arguments)
+        async with connection.call_lock:
+            try:
+                if self._challenges.get(challenge) is not analysis or analysis.files.get(file_id) is not item:
+                    raise ValueError("Challenge analysis changed")
+                if tool_name == "start_frida_session" and (
+                    not item.path.is_file() or self._sha256(item.path) != item.sha256
+                ):
+                    raise ValueError("Analysis file changed after its session was created")
+                if tool_name == "list_frida_devices":
+                    args = {}
+                elif tool_name == "start_frida_session":
+                    device, package, mode = args.get("device_id"), args.get("program"), args.get("mode")
+                    if not isinstance(device, str) or not re.fullmatch(r"emulator-\d+", device):
+                        raise ValueError("Select an Android emulator device_id")
+                    if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+                        raise ValueError("program must be an Android package name")
+                    if mode not in {"spawn", "attach"}:
+                        raise ValueError("mode must be spawn or attach")
+                    paths = (await self._adb(device, "shell", "pm", "path", package)).splitlines()
+                    if len(paths) != 1 or not paths[0].startswith("package:"):
+                        raise ValueError("Expected exactly one installed APK for this package")
+                    path = paths[0][8:]
+                    if not re.fullmatch(r"/data/app/[A-Za-z0-9_./~+=-]+/base\.apk", path):
+                        raise ValueError("Unexpected installed APK path")
+                    digest = (await self._adb(device, "shell", "sha256sum", path)).split()
+                    if not digest or digest[0].lower() != item.sha256:
+                        raise ValueError("Installed APK digest does not match the challenge file")
+                    args = {"device_id": device, "mode": mode}
+                    if mode == "spawn":
+                        args["program"] = package
+                    else:
+                        pids = (await self._adb(device, "shell", "pidof", package)).split()
+                        if len(pids) != 1 or not pids[0].isdigit():
+                            raise ValueError("Expected exactly one running package process")
+                        args["pid"] = int(pids[0])
+                else:
+                    session_id = args.get("session_id")
+                    if self._frida_sessions.get(session_id) != (challenge, file_id, connection.generation):
+                        raise ValueError("Unknown or foreign Frida session")
+                    if tool_name == "load_frida_script":
+                        if args.get("source_kind") != "inline" or not isinstance(args.get("source"), str):
+                            raise ValueError("Frida scripts must use inline source")
+                        if len(args["source"]) > 1_000_000:
+                            raise ValueError("Inline Frida script exceeds the 1 MB limit")
+                        args.pop("path", None)
+                try:
+                    result = await asyncio.wait_for(self._call_raw("rea", tool_name, args), self.tool_timeout)
+                except Exception:
+                    # A timed-out start may have created a paused process or session.
+                    # Retire the server instead of reusing uncertain session state.
+                    await self._disconnect(connection)
+                    self._frida_sessions.clear()
+                    self._rea_active = None
+                    raise
+                if self._result_is_error(result):
+                    return {"ok": False, "error": self._result_text(result)[:1000] or "REA Frida error"}
+                data = self._result_data(result)
+                if tool_name == "start_frida_session":
+                    payload = data.get("result", data) if isinstance(data, dict) else {}
+                    session_id = payload.get("session_id") if isinstance(payload, dict) else None
+                    if not isinstance(session_id, str) or not session_id:
+                        raise RuntimeError("REA did not return a Frida session ID")
+                    self._frida_sessions[session_id] = (challenge, file_id, connection.generation)
+                elif tool_name == "close_frida_session":
+                    self._frida_sessions.pop(args["session_id"], None)
+                if tool_name == "list_frida_devices" and isinstance(data, dict):
+                    data = dict(data)
+                    if isinstance(data.get("devices"), list):
+                        data["devices"] = [d for d in data["devices"] if re.fullmatch(r"emulator-\d+", str(d.get("device_id", "")))]
+                return {"ok": True, "result": self._bounded_data(data), "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS] if tool_name != "list_frida_devices" else json.dumps(data)}
+            except asyncio.CancelledError:
+                await self._disconnect(connection)
+                self._frida_sessions.clear()
+                raise
+            except Exception as exc:
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def _call_rea(self, challenge: str, tool_name: str, arguments: dict[str, Any],
+                        file_id: str) -> dict[str, Any]:
+        """Bind REA's active target or Android path to the challenge-owned file."""
+        kind = "binary" if tool_name in REA_NATIVE_TOOLS else "apk" if tool_name in REA_ANDROID_TOOLS else ""
+        if not kind:
+            return {"ok": False, "error": "REA tool is not exposed by the gateway"}
+        analysis = self._challenges.get(challenge)
+        item = analysis.files.get(file_id) if analysis else None
+        if not item or item.kind != kind:
+            return {"ok": False, "error": "Unknown or incompatible analysis file_id"}
+        connection = self.connections.get("rea")
+        if connection and connection.state != "ready" and (connection.spec.get("command") or connection.spec.get("url")):
+            await self._connect("rea")
+        if not connection or connection.state != "ready":
+            return {"ok": False, "error": "REA MCP is not available"}
+        if tool_name not in connection.tools:
+            return {"ok": False, "error": f"Unknown MCP tool rea.{tool_name}"}
+        args = dict(arguments)
+        args.pop("document", None)
+        args.pop("path", None)
+        async with connection.call_lock:
+            try:
+                if self._challenges.get(challenge) is not analysis or analysis.files.get(file_id) is not item:
+                    return {"ok": False, "error": "Challenge analysis changed while waiting for REA"}
+                if not item.path.is_file() or self._sha256(item.path) != item.sha256:
+                    return {"ok": False, "error": "Analysis file changed after its session was created"}
+                if kind == "apk":
+                    args["path"] = str(item.path)
+                    # Summary results require REA's retained-evidence views, which
+                    # are bound to this challenge and file by the gateway.
+                    if tool_name == "inspect_android_package":
+                        args.setdefault("detail", "complete")
+                else:
+                    target = (challenge, file_id, item.sha256, connection.generation)
+                    if self._rea_active and self._rea_active[3] != connection.generation:
+                        self._rea_active = None
+                    if self._rea_active != target:
+                        if self._rea_active:
+                            closed = await asyncio.wait_for(
+                                self._call_raw("rea", "close_binary", {}), self.tool_timeout
+                            )
+                            self._rea_active = None
+                            if self._result_is_error(closed):
+                                raise RuntimeError(self._result_text(closed)[:1000] or "REA close failed")
+                        opened = await asyncio.wait_for(
+                            self._call_raw("rea", "open_binary", {"path": str(item.path)}), self.tool_timeout
+                        )
+                        if self._result_is_error(opened):
+                            raise RuntimeError(self._result_text(opened)[:1000] or "REA open failed")
+                        data = self._result_data(opened)
+                        opened_target = data.get("result", {}) if isinstance(data, dict) else {}
+                        if not isinstance(opened_target, dict) or opened_target.get("sha256") != item.sha256:
+                            raise RuntimeError("REA target digest does not match the challenge file")
+                        self._rea_active = target
+                result = await asyncio.wait_for(self._call_raw("rea", tool_name, args), self.tool_timeout)
+                data = self._result_data(result)
+                self._remember_rea_evidence(challenge, file_id, connection.generation, data)
+                if self._result_is_error(result):
+                    return {"ok": False, "error": self._result_text(result)[:1000] or "REA tool returned an error"}
+                return {"ok": True, "result": self._bounded_data(data),
+                        "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS]}
+            except asyncio.CancelledError:
+                self._rea_active = None
+                await self._disconnect(connection)
+                raise
+            except Exception as exc:
+                # The server's active target is uncertain after a transport or
+                # open failure. Retire the connection rather than reuse it.
+                self._rea_active = None
+                await self._disconnect(connection)
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def _require_file(self, challenge: str, file_id: str, kind: str, server: str) -> AnalysisFile:
         analysis = self._challenges.get(challenge)
         if not analysis:
@@ -1063,6 +1733,7 @@ class SolverMcpGateway:
                 "tools": sorted(
                     tool for tool in item.tools
                     if name != "ida" or tool not in {"idb_open", "idb_list"}
+                    if name != "rea" or tool in REA_NATIVE_TOOLS | REA_ANDROID_TOOLS | REA_FRIDA_TOOLS | REA_ADB_TOOLS | {"inspect_analysis_view"}
                 ),
             }
             for name, item in self.connections.items()
@@ -1116,11 +1787,18 @@ class SolverMcpGateway:
         serialized = json.dumps(data, ensure_ascii=False, default=str)
         if len(serialized) <= MAX_TOOL_RESULT_CHARS:
             return data
-        return {
+        result = {
             "truncated": True,
             "preview": serialized[:MAX_TOOL_RESULT_CHARS],
             "original_chars": len(serialized),
         }
+        if isinstance(data, dict):
+            for record in (data, data.get("normalized_result"), data.get("result")):
+                if isinstance(record, dict):
+                    for key in ("evidence_id", "parent_evidence_id"):
+                        if isinstance(record.get(key), str):
+                            result[key] = record[key]
+        return result
 
     @classmethod
     def _result_text(cls, result: Any) -> str:
@@ -1136,22 +1814,22 @@ class SolverMcpGateway:
             return True
         data = SolverMcpGateway._result_data(result)
         if isinstance(data, dict):
-            return "error" in data or data.get("success") is False
+            return data.get("error") not in (None, "") or data.get("success") is False
         if isinstance(data, str):
             lowered = data.lstrip().lower()
             return lowered.startswith(("error:", "invalid params:", "tool error:", "exception:"))
         return False
 
 
-def make_claude_analysis_server(gateway: SolverMcpGateway, challenge: str) -> Any:
+def make_claude_analysis_server(gateway: SolverMcpGateway, challenge: str, workspace_dir: str = "") -> Any:
     """Build the same three generic broker tools for Claude Agent SDK."""
     from claude_agent_sdk import create_sdk_mcp_server, tool
 
     schema = {"type": "object", "properties": {}, "additionalProperties": False}
 
-    @tool("list_analysis_tools", "List MCP tools ready for this challenge. Returns per-file IDs for IDA/JADX.", schema)
+    @tool("list_analysis_tools", "List MCP tools ready for this challenge. Returns per-file IDs for IDA/JADX/REA.", schema)
     async def list_tools(_: dict[str, Any]) -> dict[str, Any]:
-        data = await gateway.list_analysis_tools(challenge)
+        data = await gateway.list_analysis_tools(challenge, workspace_dir=workspace_dir) if workspace_dir else await gateway.list_analysis_tools(challenge)
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, default=str)}]}
 
     @tool("analysis_status", "Show MCP server and reverse-engineering session readiness for this challenge.", schema)
@@ -1162,23 +1840,25 @@ def make_claude_analysis_server(gateway: SolverMcpGateway, challenge: str) -> An
     call_schema = {
         "type": "object",
         "properties": {
-            "server": {"type": "string", "enum": ["ida", "jadx", "kali"]},
+            "server": {"type": "string", "enum": ["ida", "jadx", "kali", "rea", "rea_full", "rea_linux", "android_runtime"]},
             "tool_name": {"type": "string"},
             "arguments": {"type": "object", "additionalProperties": True},
-            "file_id": {"type": "string", "description": "Required for IDA and JADX; omit for Kali."},
+            "file_id": {"type": "string", "description": "Required for IDA, JADX and REA; omit for Kali."},
         },
         "required": ["server", "tool_name"],
         "additionalProperties": False,
     }
 
-    @tool("call_analysis_tool", "Call one ready IDA, JADX, or Kali MCP tool for this challenge.", call_schema)
+    @tool("call_analysis_tool", "Call one ready IDA, JADX, Kali or REA MCP tool for this challenge.", call_schema)
     async def call_tool(args: dict[str, Any]) -> dict[str, Any]:
+        extra = {"workspace_dir": workspace_dir} if workspace_dir else {}
         data = await gateway.call_analysis_tool(
             challenge,
             str(args.get("server", "")),
             str(args.get("tool_name", "")),
             args.get("arguments") or {},
             str(args.get("file_id", "")),
+            **extra,
         )
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, default=str)}]}
 

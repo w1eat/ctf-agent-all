@@ -52,14 +52,18 @@ from backend.solver_base import (
 )
 from backend.tools.analysis import analysis_status, call_analysis_tool, list_analysis_tools
 from backend.tools.flag import confirm_submission, submit_artifact, submit_flag
+from backend.tools.interactive import interact_challenge
 from backend.tools.knowledge import read_knowledge, search_knowledge, stage_knowledge_script
 from backend.tools.sandbox import (
     bash,
+    bash_checked,
     check_coordinator_request,
     check_findings,
     list_files,
     notify_coordinator,
     read_file,
+    report_candidate,
+    report_experiment,
     request_coordinator,
     web_fetch,
     webhook_create,
@@ -99,23 +103,17 @@ class TracingToolset(WrapperToolset[SolverDeps]):
 
         self.tracer.tool_call(name, tool_args, step)
 
-        # Loop detection
-        coordination_tools = {"request_coordinator", "check_coordinator_request"}
-        loop_status = None if name in coordination_tools else self.loop_detector.check(name, tool_args)
-        if loop_status == "break":
-            logger.warning(f"Loop break on {name} at step {step}")
-            self.tracer.event("loop_break", tool=name, step=step)
-            # Inject loop warning by returning it as the tool result
-            return LOOP_WARNING_MESSAGE
-
+        # Coordination reports are idempotent and should not trigger loop warnings.
+        coordination_tools = {"request_coordinator", "check_coordinator_request", "report_experiment", "report_candidate"}
         with evidence_context(getattr(self.tracer, "evidence_recorder", None), name, step):
             result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
         result_str = str(result) if result is not None else ""
         self.tracer.tool_result(name, result_str, step)
 
-        # Inject loop warning alongside result on "warn" level
+        loop_status = None if name in coordination_tools else self.loop_detector.observe(name, tool_args, result)
         if loop_status == "warn":
+            self.tracer.event("loop_warning", tool=name, step=step)
             result = f"{result}\n\n{LOOP_WARNING_MESSAGE}" if isinstance(result, str) else result
 
         # Check for confirmed flag
@@ -138,9 +136,11 @@ class TracingToolset(WrapperToolset[SolverDeps]):
 
 def _build_toolset(deps: SolverDeps) -> FunctionToolset[SolverDeps]:
     """Build the raw toolset for a solver agent."""
-    tools = [bash, read_file, write_file, list_files, submit_flag, submit_artifact, confirm_submission, web_fetch,
+    tools = [bash, bash_checked, report_experiment, report_candidate, read_file, write_file, list_files, submit_flag, submit_artifact, confirm_submission, web_fetch,
              webhook_create, webhook_get_requests, check_findings, notify_coordinator, request_coordinator,
              check_coordinator_request]
+    if callable(getattr(getattr(deps, "platform", None), "interact_challenge", None)):
+        tools.append(interact_challenge)
     if deps.use_vision:
         tools.append(view_image)
     if deps.analysis_gateway:

@@ -26,6 +26,53 @@ async def bash(ctx: RunContext[SolverDeps], command: str, timeout_seconds: int =
     return await do_bash(ctx.deps.sandbox, command, timeout_seconds)
 
 
+async def bash_checked(
+    ctx: RunContext[SolverDeps],
+    preflight_command: str,
+    command: str,
+    timeout_seconds: int = 60,
+    preflight_timeout_seconds: int = 15,
+) -> str:
+    """Run a self-test, then the command only if the self-test exits successfully.
+
+    Both stages run in the same sandbox but separate shells. Use this when a
+    computation depends on a testable implementation, and make the self-test
+    check an independent reference, boundary, or invariant when available.
+    Passing a self-test only establishes the tested properties.
+    """
+    from backend.tools.checked import do_checked_bash
+
+    return await do_checked_bash(ctx.deps.sandbox, preflight_command, command,
+                                 timeout_seconds, preflight_timeout_seconds)
+
+
+async def report_experiment(
+    ctx: RunContext[SolverDeps], hypothesis_id: str, claim: str, test_id: str,
+    outcome: str, observation: str, scope: str,
+) -> str:
+    """Record one scoped test of an important hypothesis and surface counterexamples.
+
+    Outcomes are progress, no_new_evidence, candidate_rejected, or
+    hypothesis_contradicted. Give a stable hypothesis ID and a distinct test ID;
+    scope describes exactly what the result covers. Reports are unverified.
+    """
+    from backend.tools.hypothesis import do_report_experiment
+
+    return await do_report_experiment(
+        ctx.deps.hypothesis_tracker, ctx.deps.message_bus, ctx.deps.model_spec or "solver",
+        ctx.deps.role, hypothesis_id=hypothesis_id, claim=claim, test_id=test_id,
+        outcome=outcome, observation=observation, scope=scope,
+        notify_coordinator=ctx.deps.notify_coordinator,
+    )
+
+
+async def report_candidate(ctx: RunContext[SolverDeps], flag: str, evidence: str = "") -> str:
+    """Immediately report an unverified candidate and its observed source without submitting it."""
+    from backend.tools.candidate import do_report_candidate
+
+    return await do_report_candidate(ctx.deps.report_candidate, ctx.deps.notify_coordinator, flag, evidence)
+
+
 async def read_file(ctx: RunContext[SolverDeps], path: str) -> str:
     """Read a file from the container. For distfiles use paths like /challenge/distfiles/readme.txt."""
     return await do_read_file(ctx.deps.sandbox, path)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from backend.coordination import CoordinatorRequestBroker
 from backend.cost_tracker import CostTracker
+from backend.hypothesis_tracking import HypothesisTracker
 from backend.platforms.base import PlatformAdapter
 from backend.sandbox import DockerSandbox
 
@@ -17,6 +18,8 @@ if TYPE_CHECKING:
 
 # Type for the deduped submit callback: (flag) -> (display, is_confirmed)
 SubmitFn = Callable[[str], Coroutine[Any, Any, tuple[str, bool]]]
+ConfirmFn = Callable[[str], None]
+RejectFn = Callable[[str, str], Coroutine[Any, Any, None]]
 
 
 @dataclass
@@ -31,15 +34,20 @@ class SolverDeps:
     confirmed_flag: str | None = None
     message_bus: ChallengeMessageBus | None = None
     model_spec: str = ""
+    role: str = ""
     submit_fn: SubmitFn | None = None  # Deduped flag submission via swarm
+    confirmed_fn: ConfirmFn | None = None
+    rejected_fn: RejectFn | None = None
     no_submit: bool = False
     notify_coordinator: Callable[[str], Coroutine[Any, Any, None]] | None = None
+    report_candidate: Callable[[str, str], Coroutine[Any, Any, str]] | None = None
     request_coordinator: Callable[[str], Coroutine[Any, Any, dict[str, str]]] | None = None
     check_coordinator_request: Callable[[str], Coroutine[Any, Any, Any]] | None = None
     analysis_gateway: Any | None = None
     knowledge_service: Any | None = None
     knowledge_query_budget: Any | None = None
     knowledge_tracer: Any | None = None
+    hypothesis_tracker: HypothesisTracker = field(default_factory=HypothesisTracker)
 
 
 @dataclass

@@ -2,7 +2,8 @@
 # Build with: python tools/build_sandbox.py
 # The distributed image is linux/amd64. ARM64 packages use ubuntu-ports, but the
 # pinned reverse engineering and EVM binaries below are not an ARM64 build.
-FROM ubuntu:22.04
+ARG CTF_BASE_IMAGE=ctf-full-base
+FROM ubuntu:22.04 AS ctf-full-base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
@@ -159,11 +160,122 @@ RUN /opt/ctf-venv/bin/python -m playwright install --with-deps --only-shell chro
 ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
     PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:$PATH
 
+# APK rebuild, alignment and signing; kept separate from the large base layer.
+RUN apt-get update && apt-get install -y --no-install-recommends aapt apksigner dexdump enjarify libantlr3-runtime-java libjcommander-java libsmali-java maven mitmproxy openjdk-8-jdk-headless zipalign \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '#!/bin/sh\nexec java -cp "/usr/share/java/*" org.jf.smali.Main "$@"\n' > /usr/local/bin/smali \
+    && printf '#!/bin/sh\nexec java -cp "/usr/share/java/*" org.jf.baksmali.Main "$@"\n' > /usr/local/bin/baksmali \
+    && printf '#!/bin/sh\nexec /usr/bin/python3 -m enjarify.main "$@"\n' > /usr/local/bin/enjarify \
+    && chmod +x /usr/local/bin/smali /usr/local/bin/baksmali /usr/local/bin/enjarify
+
+COPY sandbox/qiling-requirements.lock /tmp/qiling-requirements.lock
+RUN /usr/bin/python3 -m venv /opt/qiling-venv \
+    && /opt/qiling-venv/bin/pip install -r /tmp/qiling-requirements.lock \
+    && /opt/qiling-venv/bin/pip check \
+    && ln -s /opt/qiling-venv/bin/qltool /usr/local/bin/qltool \
+    && ln -s /opt/qiling-venv/bin/python /usr/local/bin/qiling-python \
+    && rm /tmp/qiling-requirements.lock
+
+# unidbg's Java 8 build is isolated from Ghidra's Java 21 runtime.
+RUN git init -q /opt/unidbg \
+    && git -C /opt/unidbg remote add origin https://github.com/zhkl0228/unidbg.git \
+    && git -C /opt/unidbg fetch -q --depth=1 origin ee936a4bedb02b1e2d61533275246c49ed390e22 \
+    && git -C /opt/unidbg checkout -q FETCH_HEAD
+RUN --mount=type=cache,target=/root/.m2 \
+    cd /opt/unidbg \
+    && JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64 PATH=/usr/lib/jvm/java-8-openjdk-amd64/bin:$PATH \
+       mvn -B -ntp -pl unidbg-android -am -Dmaven.test.skip=true -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true install \
+    && cp -a /root/.m2 /opt/unidbg-m2 \
+    && printf '#!/bin/sh\nexport JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64\nexport PATH="$JAVA_HOME/bin:$PATH"\nexec mvn -Dmaven.repo.local=/opt/unidbg-m2/repository "$@"\n' > /usr/local/bin/unidbg-mvn \
+    && chmod +x /usr/local/bin/unidbg-mvn
+
+# The default uses the complete source-built base above. An explicitly supplied
+# existing compatible image can be used to rebuild just the extra tool layers.
+FROM ${CTF_BASE_IMAGE} AS ctf-sandbox
+
+# Additional CTF utilities are kept after the existing image layers to avoid
+# rebuilding the larger toolchains whenever this selection changes.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cargo gdbserver golang nasm nodejs outguess pcapfix php-cli qemu-system-arm \
+    qemu-system-mips qemu-system-x86 qpdf rustc socat yara \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY sandbox/extra-requirements.lock /tmp/extra-requirements.lock
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/ctf-venv/bin/python -m pip install -r /tmp/extra-requirements.lock \
+    && rm /tmp/extra-requirements.lock \
+    && ln -s libnvrtc.so.12 /opt/ctf-venv/lib/python3.10/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so
+
+ENV LD_LIBRARY_PATH=/opt/ctf-venv/lib/python3.10/site-packages/nvidia/cuda_nvrtc/lib
+
+RUN gem install one_gadget -v 1.9.0 --no-document \
+    && gem install seccomp-tools -v 1.5.0 --no-document
+
+RUN git init -q /opt/gef \
+    && git -C /opt/gef remote add origin https://github.com/hugsy/gef.git \
+    && git -C /opt/gef fetch -q --depth=1 origin 809864d00442f9993298e33fd9cd282d687d2f45 \
+    && git -C /opt/gef checkout -q FETCH_HEAD \
+    && printf '\nsource /opt/gef/gef.py\n' >> /etc/gdb/gdbinit
+
+RUN git init -q /tmp/bkcrack \
+    && git -C /tmp/bkcrack remote add origin https://github.com/kimci86/bkcrack.git \
+    && git -C /tmp/bkcrack fetch -q --depth=1 origin d6baae68c3e009ec2be7b19a53986c75de474131 \
+    && git -C /tmp/bkcrack checkout -q FETCH_HEAD \
+    && cmake -S /tmp/bkcrack -B /tmp/bkcrack/build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /tmp/bkcrack/build -j4 \
+    && cmake --install /tmp/bkcrack/build \
+    && rm -rf /tmp/bkcrack
+
+RUN git init -q /tmp/john \
+    && git -C /tmp/john remote add origin https://github.com/openwall/john.git \
+    && git -C /tmp/john fetch -q --depth=1 origin 37bebbe4b6442c8dd3888e5848ef062c0783e9f3 \
+    && git -C /tmp/john checkout -q FETCH_HEAD \
+    && cd /tmp/john/src && ./configure && make -s -j4 \
+    && mv /tmp/john/run /opt/john-jumbo \
+    && ln -s /opt/john-jumbo/john /usr/local/bin/john \
+    && ln -s /opt/john-jumbo/zip2john /usr/local/bin/zip2john \
+    && ln -s /opt/john-jumbo/rar2john /usr/local/bin/rar2john \
+    && rm -rf /tmp/john
+
+RUN curl -fL --retry 3 -o /tmp/feroxbuster.tar.gz \
+      https://github.com/epi052/feroxbuster/releases/download/v2.11.0/x86_64-linux-feroxbuster.tar.gz \
+    && echo '2c6f2804b32e28eba93b0cfd6c793e8ca4ab1e070659c447bf273a61404cee2f  /tmp/feroxbuster.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/feroxbuster.tar.gz -C /usr/local/bin feroxbuster \
+    && rm /tmp/feroxbuster.tar.gz \
+    && git init -q /opt/didier-stevens \
+    && git -C /opt/didier-stevens remote add origin https://github.com/DidierStevens/DidierStevensSuite.git \
+    && git -C /opt/didier-stevens fetch -q --depth=1 origin 7d625d0b05c4638b981a2a2cc9a8481d7b73e56d \
+    && git -C /opt/didier-stevens checkout -q FETCH_HEAD \
+    && chmod +x /opt/didier-stevens/pdfid.py /opt/didier-stevens/pdf-parser.py \
+    && ln -s /opt/didier-stevens/pdfid.py /usr/local/bin/pdfid.py \
+    && ln -s /opt/didier-stevens/pdf-parser.py /usr/local/bin/pdf-parser.py
+
+# bkcrack's upstream CMake project installs its executable at the prefix root.
+RUN ln -s /usr/local/bkcrack /usr/local/bin/bkcrack
+
+RUN curl -fL --retry 3 -o /tmp/node.tar.xz \
+      https://nodejs.org/dist/v22.21.1/node-v22.21.1-linux-x64.tar.xz \
+    && echo '680d3f30b24a7ff24b98db5e96f294c0070f8f9078df658da1bce1b9c9873c88  /tmp/node.tar.xz' | sha256sum -c - \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm /tmp/node.tar.xz
+
+# The upstream feroxbuster archive does not mark its binary executable.
+RUN chmod +x /usr/local/bin/feroxbuster
+
+# John resolves its data directory from argv[0], so a symlink is insufficient.
+RUN rm /usr/local/bin/john \
+    && printf '#!/bin/sh\nexec /opt/john-jumbo/john "$@"\n' > /usr/local/bin/john \
+    && chmod +x /usr/local/bin/john
+
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep wabt \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY sandbox/tool-manifest.json /opt/ctf/tool-manifest.json
 COPY sandbox/ctf-tools-check.py /usr/local/bin/ctf-tools-check
+COPY sandbox/mobile-device-check.py /usr/local/bin/mobile-device-check
 COPY sandbox/smoke.py /opt/ctf/smoke.py
 COPY sandbox/fixtures/TestActivity.apk /opt/ctf/fixtures/TestActivity.apk
-RUN chmod +x /usr/local/bin/ctf-tools-check \
+RUN chmod +x /usr/local/bin/ctf-tools-check /usr/local/bin/mobile-device-check \
     && ctf-tools-check --write-reference /tools.txt \
     && python3 -m pip check
 

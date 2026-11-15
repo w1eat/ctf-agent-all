@@ -54,6 +54,11 @@ class CoordinatorRequestBroker:
     def set_wakeup(self, wakeup: Callable[[], None]) -> None:
         self._wakeup = wakeup
 
+    def wake(self) -> None:
+        """Wake the coordinator when an asynchronous solver event arrives."""
+        if self._wakeup is not None:
+            self._wakeup()
+
     @staticmethod
     def _finish(request: _CoordinatorRequest, status: str, response: str) -> None:
         request.state = status
@@ -248,7 +253,7 @@ async def check_coordinator(check_fn, request_id: str = "") -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-def make_claude_coordination_server(request_fn, check_fn=None):
+def make_claude_coordination_server(request_fn, check_fn=None, interaction_fn=None):
     """Expose the same request tools through Claude Agent SDK's MCP server."""
     from claude_agent_sdk import create_sdk_mcp_server, tool
 
@@ -270,4 +275,19 @@ def make_claude_coordination_server(request_fn, check_fn=None):
         result = await check_coordinator(check_fn, args.get("request_id", ""))
         return {"content": [{"type": "text", "text": result}]}
 
-    return create_sdk_mcp_server("coordination", tools=[request_coordinator, check_coordinator_request])
+    tools = [request_coordinator, check_coordinator_request]
+    if interaction_fn is not None:
+        @tool(
+            "interact_challenge",
+            "Send one message to this challenge's configured browser chat and wait for its final visible reply. Unknown means possibly sent; inspect before retrying.",
+            {"message": str},
+        )
+        async def interact_challenge(args: dict) -> dict:
+            result = await interaction_fn(args.get("message", ""))
+            if not isinstance(result, str):
+                result = json.dumps(result, ensure_ascii=False)
+            return {"content": [{"type": "text", "text": result}]}
+
+        tools.append(interact_challenge)
+
+    return create_sdk_mcp_server("coordination", tools=tools)

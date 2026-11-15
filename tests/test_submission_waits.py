@@ -3,7 +3,21 @@ from types import SimpleNamespace
 import pytest
 
 from backend.platforms.browser_mcp import BrowserAutoPlatformAdapter
-from backend.platforms.recipes import PlatformRecipe, RecipeStep
+from backend.platforms.recipes import PlatformRecipe, RecipeStep, submission_recipe_issue
+
+
+def test_wait_aliases_are_preserved_and_invalid_wait_is_rejected():
+    assert RecipeStep.model_validate({"action": "wait_for", "time": 2}).data == {"time": 2}
+    assert RecipeStep.model_validate({"action": "wait_for", "text": "Ready"}).value == "Ready"
+    recipe = PlatformRecipe.model_validate({
+        "platform_origin": "https://platform.test", "challenge_id": "demo", "kind": "artifact",
+        "steps": [
+            {"action": "navigate", "value": "https://platform.test/{challenge_id}"},
+            {"action": "type", "target": "textarea", "value": "{code}"},
+            {"action": "wait_for"}, {"action": "click", "target": "button"},
+        ],
+    })
+    assert submission_recipe_issue(recipe, "https://platform.test") == "Wait step needs text or time"
 
 
 @pytest.mark.asyncio

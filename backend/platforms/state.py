@@ -164,8 +164,79 @@ class ChallengeStateStore:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (run_id, native_id)
                 );
+                CREATE TABLE IF NOT EXISTS interactive_pending (
+                    run_id TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    page_url TEXT NOT NULL,
+                    baseline_reply_count INTEGER NOT NULL,
+                    baseline_reply_sha256 TEXT NOT NULL,
+                    requested_at REAL NOT NULL,
+                    PRIMARY KEY (run_id, native_id)
+                );
+                CREATE TABLE IF NOT EXISTS interactive_recovery (
+                    run_id TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    PRIMARY KEY (run_id, native_id, kind)
+                );
                 """
             )
+
+    def save_interactive_recovery(self, native_id: str, kind: str, data: dict[str, Any]) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO interactive_recovery VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(run_id, native_id, kind) DO UPDATE SET data_json=excluded.data_json",
+                (self.run_id, native_id, kind, json.dumps(data)),
+            )
+
+    def get_interactive_recovery(self, native_id: str, kind: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT data_json FROM interactive_recovery WHERE run_id=? AND native_id=? AND kind=?",
+                (self.run_id, native_id, kind),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def clear_interactive_recovery(self, native_id: str, kind: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM interactive_recovery WHERE run_id=? AND native_id=? AND kind=?",
+                               (self.run_id, native_id, kind))
+
+    def finish_interactive_submission(self, native_id: str, data: dict[str, Any]) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO interactive_recovery VALUES (?, ?, 'verdict', ?) "
+                "ON CONFLICT(run_id, native_id, kind) DO UPDATE SET data_json=excluded.data_json",
+                (self.run_id, native_id, json.dumps(data)),
+            )
+            connection.execute("DELETE FROM interactive_recovery WHERE run_id=? AND native_id=? AND kind='submission'",
+                               (self.run_id, native_id))
+
+    def save_interactive_pending(self, native_id: str, page_url: str, reply_count: int,
+                                 reply_sha256: str, requested_at: float) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO interactive_pending VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id, native_id) DO UPDATE SET page_url=excluded.page_url, "
+                "baseline_reply_count=excluded.baseline_reply_count, "
+                "baseline_reply_sha256=excluded.baseline_reply_sha256, requested_at=excluded.requested_at",
+                (self.run_id, native_id, page_url, reply_count, reply_sha256, requested_at),
+            )
+
+    def get_interactive_pending(self, native_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM interactive_pending WHERE run_id=? AND native_id=?",
+                (self.run_id, native_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def clear_interactive_pending(self, native_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM interactive_pending WHERE run_id=? AND native_id=?",
+                               (self.run_id, native_id))
 
     def save_artifact_submission(self, native_id: str, submission_id: str, status: str, evidence: str) -> None:
         with self._connect() as connection:

@@ -294,6 +294,15 @@ async def test_claude_solver_exposes_and_allows_coordination_tool(tmp_path, monk
         decision = await hook({"hook_event_name": "PreToolUse", "tool_name": "mcp__coordination__request_coordinator",
                                "tool_input": {"message": "inspect"}}, "call-1", None)
         assert decision == {}
+        command = "printf '%s\\n' '$MFT' | missing-command"
+        decision = await hook({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                               "tool_input": {"command": command}}, "call-2", None)
+        import shlex
+
+        rewritten = decision["hookSpecificOutput"]["updatedInput"]["command"]
+        assert shlex.split(rewritten) == [
+            "docker", "exec", "-i", "test-container", "bash", "-o", "pipefail", "-c", command,
+        ]
     finally:
         await solver.stop()
 
@@ -588,6 +597,6 @@ def test_interactive_capability_and_other_requests_are_exposed(tmp_path):
     meta = ChallengeMeta.from_yaml(path)
     prompt = build_prompt(meta, [], has_coordinator=True)
     assert "browser_chat" in meta.capabilities
-    assert "FIRST ACTION REQUIRED**: Use `request_coordinator`" in prompt
+    assert "FIRST ACTION REQUIRED**: Use the challenge-scoped `interact_challenge`" in prompt
     assert "attachment" in prompt and "environment" in prompt
-    assert "FIRST ACTION REQUIRED**: Use `request_coordinator`" not in build_prompt(meta, [], has_coordinator=False)
+    assert "challenge-scoped `interact_challenge`" not in build_prompt(meta, [], has_coordinator=False)

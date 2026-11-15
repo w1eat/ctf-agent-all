@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-import shlex
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
@@ -158,11 +157,24 @@ class DockerSandbox:
             distfiles_path = Path(self._empty_distfiles_dir)
         distfiles = str(distfiles_path)
 
-        binds: list[str] = [f"{self.workspace_dir}:/challenge/workspace:rw"]
+        mounts: list[dict[str, Any]] = [
+            {
+                "Type": "bind",
+                "Source": self.workspace_dir,
+                "Target": "/challenge/workspace",
+                "ReadOnly": False,
+            }
+        ]
         if Path(distfiles).exists():
-            binds.append(f"{distfiles}:/challenge/distfiles:ro")
+            mounts.append({
+                "Type": "bind", "Source": distfiles,
+                "Target": "/challenge/distfiles", "ReadOnly": True,
+            })
         if Path(meta_yml).exists():
-            binds.append(f"{meta_yml}:/challenge/metadata.yml:ro")
+            mounts.append({
+                "Type": "bind", "Source": meta_yml,
+                "Target": "/challenge/metadata.yml", "ReadOnly": True,
+            })
 
         config = {
             "Image": self.image,
@@ -171,7 +183,7 @@ class DockerSandbox:
             "Tty": False,
             "Labels": {CONTAINER_LABEL: "true"},
             "HostConfig": {
-                "Binds": binds,
+                "Mounts": mounts,
                 "ExtraHosts": ["host.docker.internal:host-gateway"],
                 "CapAdd": ["SYS_ADMIN", "SYS_PTRACE"],
                 "SecurityOpt": ["seccomp=unconfined"],
@@ -204,9 +216,11 @@ class DockerSandbox:
     async def _exec_inner(self, command: str, timeout_s: int) -> ExecResult:
         # Wrap command with `timeout` so the container kills the process on expiry.
         # --signal=KILL ensures hard kill; --kill-after=5 is a safety net.
-        wrapped = f"timeout --signal=KILL --kill-after=5 {timeout_s} bash -c {shlex.quote(command)}"
         exec_instance = await self._container.exec(
-            cmd=["bash", "-c", wrapped],
+            cmd=[
+                "timeout", "--signal=KILL", "--kill-after=5", str(timeout_s),
+                "bash", "-o", "pipefail", "-c", command,
+            ],
             stdout=True,
             stderr=True,
             tty=False,

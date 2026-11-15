@@ -64,6 +64,30 @@ async def test_safe_nested_archive_discovery_and_apk_classification(tmp_path: Pa
     assert all(item.path.is_relative_to(analysis_dir) for item in files)
 
 
+def test_apk_native_and_multidex_discovery_respects_archive_safety(tmp_path: Path) -> None:
+    challenge = tmp_path / "challenge"
+    distfiles = challenge / "distfiles"
+    distfiles.mkdir(parents=True)
+    with zipfile.ZipFile(distfiles / "app.apk", "w") as apk:
+        apk.writestr("AndroidManifest.xml", '<manifest package="example"/>')
+        apk.writestr("classes.dex", b"dex\n035\0")
+        apk.writestr("classes2.dex", b"dex\n035\0")
+        apk.writestr("lib/arm64-v8a/libcheck.so", b"\x7fELF" + b"\0" * 64)
+        apk.writestr("assets/large.txt", b"not needed")
+        apk.writestr("lib/../../escape.so", b"\x7fELF")
+    gateway = _gateway(tmp_path)
+    analysis_dir = gateway.runtime_root / "analysis"
+    analysis = ChallengeAnalysis("test", challenge, analysis_dir)
+    files = gateway._collect_analysis_files(analysis)
+    assert sum(item.kind == "apk" for item in files) == 1
+    assert {item.path.name for item in files if item.kind == "binary"} == {
+        "classes.dex", "classes2.dex", "libcheck.so"
+    }
+    assert not list(analysis_dir.rglob("large.txt"))
+    assert not list(analysis_dir.rglob("escape.so"))
+    assert all(item.path.is_relative_to(analysis_dir) for item in files)
+
+
 class _McpResult:
     def __init__(self, payload: dict) -> None:
         self.is_error = False
@@ -265,6 +289,41 @@ async def test_kali_tools_are_listed_for_challenge_without_files(tmp_path: Path)
     assert [tool["name"] for tool in listed["tools"]] == ["server_health"]
 
 
+@pytest.mark.asyncio
+async def test_kali_timeout_does_not_replay_possibly_executed_command(tmp_path: Path) -> None:
+    gateway = _gateway(tmp_path, kali_tool_timeout_seconds=0.05, kali_timeout_cooldown_seconds=1)
+    gateway.connections["kali"] = McpConnection(
+        "kali", {}, tools={"execute": {"name": "execute"}}, state="ready"
+    )
+    calls = []
+
+    async def slow(server, tool_name, arguments):
+        calls.append((server, tool_name, arguments))
+        await asyncio.sleep(60)
+
+    gateway._call_raw = slow  # type: ignore[method-assign]
+    first = await asyncio.wait_for(gateway.call_analysis_tool("ctf", "kali", "execute", {"command": "probe"}), 1)
+    assert first["timed_out"] and first["outcome"] == "unknown"
+    assert "inspect its outcome" in first["error"]
+    second = await gateway.call_analysis_tool("ctf", "kali", "execute", {"command": "probe"})
+    assert second["timeout_cooldown"]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_kali_timeout_includes_waiting_for_the_call_lock(tmp_path: Path) -> None:
+    gateway = _gateway(tmp_path, kali_tool_timeout_seconds=0.05)
+    connection = McpConnection("kali", {}, tools={"execute": {"name": "execute"}}, state="ready")
+    gateway.connections["kali"] = connection
+    await connection.call_lock.acquire()
+    try:
+        result = await asyncio.wait_for(gateway.call_analysis_tool("ctf", "kali", "execute", {}), 1)
+    finally:
+        connection.call_lock.release()
+    assert result["timed_out"] and result["outcome"] == "not_started"
+    assert gateway._kali_retry_after == 0
+
+
 def test_mcp_tool_schema_uses_sdk_v2_field_names() -> None:
     assert SolverMcpGateway._tool_input_schema(
         SimpleNamespace(input_schema={"type": "object"})
@@ -312,6 +371,7 @@ def test_mcp_result_helpers_prefer_v2_snake_case_fields() -> None:
 
 def test_mcp_textual_errors_are_detected() -> None:
     assert SolverMcpGateway._result_is_error(_McpResult({"error": "bad input"}))
+    assert not SolverMcpGateway._result_is_error(_McpResult({"error": None, "addr": "0x2590"}))
     result = SimpleNamespace(isError=False, structuredContent=None, content=[SimpleNamespace(type="text", text="Invalid params: missing value")])
     assert SolverMcpGateway._result_is_error(result)
 
@@ -370,6 +430,40 @@ async def test_stdio_context_is_closed_by_the_task_that_opened_it(tmp_path: Path
 
     assert task_ids["stdio_enter"] == task_ids["stdio_exit"]
     assert task_ids["session_enter"] == task_ids["session_exit"]
+
+
+@pytest.mark.asyncio
+async def test_connects_to_existing_streamable_http_server(tmp_path: Path, monkeypatch) -> None:
+    import backend.solver_mcp as solver_mcp
+
+    seen = []
+
+    @asynccontextmanager
+    async def transport(url, headers=None):
+        seen.append((url, headers))
+        yield object(), object(), lambda: None
+        seen.append("closed")
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[])
+
+    monkeypatch.setattr(solver_mcp, "streamable_http_client", transport)
+    monkeypatch.setattr(solver_mcp, "ClientSession", lambda *_args: Session())
+    gateway = _gateway(tmp_path, servers={"ida": {"url": "http://localhost:9000/mcp", "headers": {"X-Test": "yes"}}})
+    await gateway.start()
+    assert gateway.connections["ida"].state == "ready"
+    await gateway.close()
+    assert seen == [("http://localhost:9000/mcp", {"X-Test": "yes"}), "closed"]
 
 
 @pytest.mark.asyncio

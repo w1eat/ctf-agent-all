@@ -6,7 +6,26 @@
   "ida_concurrency": 4,
   "connect_timeout_seconds": 90,
   "tool_timeout_seconds": 300,
+  "kali_tool_timeout_seconds": 20,
+  "kali_timeout_cooldown_seconds": 60,
   "jadx_ready_timeout_seconds": 180,
+  "android_runtime": {
+    "emulator": "<android-sdk>/emulator/emulator.exe",
+    "sdk_root": "<android-sdk>",
+    "avd_home": "<dedicated-avd-directory>",
+    "avd_name": "CTF_Agent_Android11",
+    "avdmanager": "<android-sdk>/cmdline-tools/latest/bin/avdmanager.bat",
+    "system_image": "system-images;android-30;google_apis;x86_64",
+    "java_home": "<jdk-directory>",
+    "adb": "<android-sdk>/platform-tools/adb.exe",
+    "port": 5564,
+    "boot_timeout_seconds": 300,
+    "frida_server": "<frida-server-android-x86_64>",
+    "frida_abi": "x86_64",
+    "frida_client_package": "<rea-agents>/node_modules/frida/package.json",
+    "frida_client_module": "<rea-agents>/node_modules/frida",
+    "node": "<node-executable>"
+  },
   "jadx_gui": {
     "command": "E:\\code\\java\\jdk-21.0.7\\bin\\java.exe",
     "args": [
@@ -33,6 +52,20 @@
         "--jadx-port",
         "8650"
       ]
+    },
+    "rea_linux": {
+      "command": "C:\\Windows\\System32\\wsl.exe",
+      "args": ["-d", "REA-Linux", "-u", "root", "--exec", "/opt/rea-linux-mcp"]
+    },
+    "rea": {
+      "command": "node",
+      "args": ["<absolute-path-to-rea-agents>/scripts/rea.mjs", "mcp"],
+      "env": {
+        "REA_ANALYSIS_PROVIDER": "auto",
+        "GHIDRA_INSTALL_DIR": "<absolute-path-to-ghidra>",
+        "JAVA_HOME": "<absolute-path-to-jdk>",
+        "REA_JADX_MCP_JAR": "<absolute-path-to-jadx-mcp-jar>"
+      }
     },
     "kali": {
       "command": "E:\\code\\python311\\python.exe",

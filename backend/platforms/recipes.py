@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ SAVE_RECIPE_TOOL_SCHEMA: dict[str, Any] = {
     "properties": {
         "data": {
             "type": "object",
-            "description": "Credential-free submission workflow. Use action/value and data.submit in each step.",
+            "description": "Credential-free, challenge-scoped workflow. Flag/artifact recipes use action/value steps; interactive recipes use kind=interactive, steps=[], and observed interaction selectors.",
             "properties": {
                 "platform_origin": {"type": "string"},
                 "challenge_id": {"type": "string", "description": "Native challenge ID for a challenge-specific workflow."},
@@ -30,10 +31,11 @@ SAVE_RECIPE_TOOL_SCHEMA: dict[str, Any] = {
                             "action": {"type": "string", "enum": ["navigate", "type", "fill", "click", "upload", "wait_for", "snapshot"]},
                             "target": {"type": "string", "description": "Stable CSS selector observed on the page"},
                             "value": {"type": "string"},
-                            "data": {"type": "object", "properties": {"submit": {"type": "boolean"}}},
+                            "data": {"type": "object", "properties": {"submit": {"type": "boolean"}, "text": {"type": "string"}, "time": {"type": "number"}}},
                             "type": {"type": "string", "description": "Legacy alias for action"},
                             "url": {"type": "string", "description": "Legacy alias for navigate value"},
                             "text": {"type": "string", "description": "Legacy alias for type value"},
+                            "time": {"type": "number", "description": "Wait duration in seconds for wait_for"},
                             "submit": {"type": "boolean", "description": "Legacy alias for data.submit"},
                         },
                         "anyOf": [{"required": ["action"]}, {"required": ["type"]}],
@@ -42,8 +44,25 @@ SAVE_RECIPE_TOOL_SCHEMA: dict[str, Any] = {
                 "success_markers": {"type": "array", "items": {"type": "string"}},
                 "failure_markers": {"type": "array", "items": {"type": "string"}},
                 "tracking": {"type": "object", "description": "Observed receipt ID regex, same-origin result URL and ID-specific result selector.", "properties": {"id_pattern": {"type": "string"}, "url": {"type": "string"}, "target": {"type": "string"}, "interval_seconds": {"type": "number"}, "timeout_seconds": {"type": "number"}}},
+                "interaction": {
+                    "type": "object",
+                    "description": "Stable, observed selectors for one challenge's chat page. Do not include credentials or expiring element references.",
+                    "properties": {
+                        "page_url": {"type": "string", "description": "Observed same-origin chat URL; may contain {challenge_id}."},
+                        "flag_page_url": {"type": "string", "description": "Optional same-origin page URL containing the flag form; defaults to page_url."},
+                        "message_input": {"type": "string", "description": "CSS selector for the chat textbox."},
+                        "send_button": {"type": "string", "description": "CSS selector for the chat send button."},
+                        "assistant_reply": {"type": "string", "description": "CSS selector matching assistant replies only."},
+                        "busy_indicator": {"type": "string", "description": "Optional CSS selector for a visible response-in-progress indicator."},
+                        "flag_input": {"type": "string", "description": "Optional CSS selector for the platform's flag submission field."},
+                        "flag_submit": {"type": "string", "description": "Optional CSS selector for the platform's flag submit button."},
+                        "poll_interval_seconds": {"type": "number"},
+                        "timeout_seconds": {"type": "number"},
+                    },
+                    "required": ["page_url", "message_input", "send_button", "assistant_reply"],
+                },
             },
-            "required": ["platform_origin", "steps"],
+            "required": ["platform_origin", "challenge_id", "kind", "steps"],
         }
     },
     "required": ["data"],
@@ -81,6 +100,15 @@ class RecipeStep(BaseModel):
                     raise ValueError("conflicting submit and data.submit fields")
                 data["submit"] = step.pop("submit")
                 step["data"] = data
+        elif step.get("action") == "wait_for":
+            if "text" in step:
+                move("text", "value")
+            if "time" in step:
+                data = dict(step.get("data") or {})
+                if "time" in data and data["time"] != step["time"]:
+                    raise ValueError("conflicting time and data.time fields")
+                data["time"] = step.pop("time")
+                step["data"] = data
         return step
 
     @field_validator("target", mode="before")
@@ -103,6 +131,21 @@ class RecipeStep(BaseModel):
         return value
 
 
+class InteractiveRecipe(BaseModel):
+    """Stable selectors for one challenge's browser chat and optional flag form."""
+
+    page_url: str
+    flag_page_url: str = ""
+    message_input: str
+    send_button: str
+    assistant_reply: str
+    busy_indicator: str = ""
+    flag_input: str = ""
+    flag_submit: str = ""
+    poll_interval_seconds: float = 1.0
+    timeout_seconds: float = 60.0
+
+
 class PlatformRecipe(BaseModel):
     platform_origin: str
     challenge_id: str = ""
@@ -113,6 +156,7 @@ class PlatformRecipe(BaseModel):
     success_markers: list[str] = Field(default_factory=list)
     failure_markers: list[str] = Field(default_factory=list)
     tracking: dict[str, Any] = Field(default_factory=dict)
+    interaction: InteractiveRecipe | None = None
 
 
 class RecipeStore:
@@ -142,7 +186,7 @@ class RecipeStore:
 
 
 def submission_recipe_issue(recipe: PlatformRecipe | None, origin: str) -> str | None:
-    """Reject recipes that cannot submit a flag for the configured platform."""
+    """Reject recipes that are unsafe or incomplete for the configured platform."""
     if recipe is None:
         return "No submit recipe is available for this platform"
     if recipe.platform_origin.rstrip("/") != origin.rstrip("/"):
@@ -151,8 +195,50 @@ def submission_recipe_issue(recipe: PlatformRecipe | None, origin: str) -> str |
         return "Unsupported submission workflow kind"
     if not recipe.challenge_id:
         return "Submission workflows must be scoped to a challenge"
+    expected = urlparse(origin)
     if recipe.kind == "interactive":
-        return None if not recipe.steps else "Interactive workflows do not accept scripted steps"
+        if recipe.steps:
+            return "Interactive workflows do not accept scripted steps"
+        interaction = recipe.interaction
+        if interaction is None:
+            return None
+        page_urls = [interaction.page_url]
+        if interaction.flag_page_url:
+            page_urls.append(interaction.flag_page_url)
+        for page_url_template in page_urls:
+            page_url = page_url_template.replace("{challenge_id}", recipe.challenge_id)
+            parsed = urlparse(page_url)
+            if (parsed.scheme.casefold(), parsed.netloc.casefold()) != (
+                expected.scheme.casefold(), expected.netloc.casefold()
+            ):
+                return "Interactive chat and flag pages must stay on the configured platform origin"
+        selectors = {
+            "message_input": interaction.message_input,
+            "send_button": interaction.send_button,
+            "assistant_reply": interaction.assistant_reply,
+            "busy_indicator": interaction.busy_indicator,
+            "flag_input": interaction.flag_input,
+            "flag_submit": interaction.flag_submit,
+        }
+        if any(not selector.strip() or len(selector) > 500 for key, selector in selectors.items()
+               if key in {"message_input", "send_button", "assistant_reply"}):
+            return "Interactive recipe needs bounded CSS selectors for chat input, send button, and assistant replies"
+        if bool(interaction.flag_input) != bool(interaction.flag_submit):
+            return "Interactive flag submission needs both flag_input and flag_submit selectors"
+        if interaction.flag_input and (
+            interaction.flag_input == interaction.message_input
+            or interaction.flag_submit == interaction.send_button
+        ):
+            return "Interactive chat controls and flag submission controls must be separate"
+        if interaction.flag_input and not recipe.success_markers:
+            return "Interactive flag submission needs at least one observed success marker"
+        if any(len(selector) > 500 for selector in selectors.values()):
+            return "Interactive CSS selectors must be at most 500 characters"
+        if not 0.2 <= interaction.poll_interval_seconds <= 5:
+            return "Interactive polling interval must be between 0.2 and 5 seconds"
+        if not 1 <= interaction.timeout_seconds <= 90:
+            return "Interactive response timeout must be between 1 and 90 seconds"
+        return None
     if not recipe.steps:
         return "Submit recipe has no browser steps"
     if any(step.action not in {"navigate", "type", "fill", "click", "upload", "wait_for", "snapshot"}
@@ -161,8 +247,16 @@ def submission_recipe_issue(recipe: PlatformRecipe | None, origin: str) -> str |
     for index, step in enumerate(recipe.steps):
         if step.action == "upload" and (index == 0 or recipe.steps[index - 1].action != "click"):
             return "Upload must immediately follow the observed file chooser click"
+        if step.action == "wait_for":
+            text = step.value or step.data.get("text", "")
+            duration = step.data.get("time")
+            if text and not isinstance(text, str):
+                return "Wait text must be a string"
+            if duration is not None and (isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration < 0):
+                return "Wait time must be a finite non-negative number"
+            if not text and duration is None:
+                return "Wait step needs text or time"
 
-    expected = urlparse(origin)
     if recipe.tracking:
         tracking = recipe.tracking
         url = str(tracking.get("url", ""))

@@ -33,7 +33,7 @@ CTF Agent All 将一次解题组织为“题目发现 → 资源准备 → 多�
 | 浏览器平台适配 | 通过真实页面完成平台登录、题目登记、附件下载、环境操作及 Flag 提交；用浏览器 recipe 保存可复用操作步骤。 | [`backend/platforms/`](backend/platforms/)、[`submission_setup.py`](backend/submission_setup.py) |
 | 资源准备与解题分离 | 后台队列处理已登记未解题的附件准备；独立配置准备并发与解题并发，校验资源后再派发 Solver。 | [`preparation.py`](backend/preparation.py)、[`coordinator_core.py`](backend/agents/coordinator_core.py) |
 | 持久化题包状态 | SQLite 保存题目、资源与运行状态；区分资源就绪、等待环境及需要人工操作，支持恢复已有运行。 | [`backend/platforms/`](backend/platforms/)、[`cli.py`](backend/cli.py) |
-| 分角色协作与候选复核 | 为 Solver 分配不同分析角色，累计独立验证来源；需要时创建新的验证会话和沙箱，减少重复推理与候选误判。 | [`swarm.py`](backend/agents/swarm.py)、[`candidate_registry.py`](backend/candidate_registry.py) |
+| 分角色协作与候选复核 | 为 Solver 分配不同分析角色，保留各来源的证据；需要时创建新的复核会话和沙箱，模型意见一致不自动证明证据独立。 | [`swarm.py`](backend/agents/swarm.py)、[`candidate_registry.py`](backend/candidate_registry.py) |
 | 统一专业分析工具网关 | Claude、Codex 和 API Solver 共用 IDA、JADX、Kali 工具，以本题文件 ID 绑定分析会话，管理工具并发与生命周期。 | [`solver_mcp.py`](backend/solver_mcp.py)、[`tools/analysis.py`](backend/tools/analysis.py) |
 | 知识版本与审核流程 | 联合检索历史解题记忆、本地方法卡和外部资料；运行固定知识快照，方法草稿经人工审核进入正式语料。 | [`knowledge_service.py`](backend/knowledge_service.py)、[`local_knowledge.py`](backend/local_knowledge.py) |
 | 题解、EXP 与复现证据 | 候选出现后安排中文题解，保存实际脚本与产物，在新沙箱尝试复现并记录结果。 | [`writeups.py`](backend/writeups.py)、[`writeup_writer.py`](backend/writeup_writer.py) |
@@ -124,6 +124,15 @@ uv run python tools/build_sandbox.py
 
 完整镜像构建会下载并安装各类 CTF 工具，默认检查 Docker 数据目录至少有 **30 GiB** 可用空间。构建与离线验收报告保存为 `logs/sandbox-build-report.json`。
 
+若已有与当前项目基础工具链兼容的镜像，可以显式指定该镜像，增量构建工具扩展层；随后仍应进行完整验收：
+
+```powershell
+docker build --platform linux/amd64 -f sandbox/Dockerfile.sandbox --build-arg CTF_BASE_IMAGE=ctf-sandbox:before-tools-20261113 -t ctf-sandbox:candidate .
+uv run python tools/build_sandbox.py --image ctf-sandbox:candidate --skip-build
+```
+
+将示例中的基础镜像名替换为本机已有的兼容镜像。此模式不会重新构建基础层；需要验证基础层源码变更时应使用默认的完整构建。
+
 已有 `ctf-sandbox` 镜像时，可只运行构建脚本的验收阶段：
 
 ```powershell
@@ -142,11 +151,11 @@ uv run ctf-writeup --help
 
 | 类别 | 镜像中的主要工具 |
 | --- | --- |
-| Web / OSINT | SQLMap、ffuf、DNS/WHOIS、Playwright、Chromium |
-| PWN / 逆向 | GDB、多架构运行库、QEMU user mode、radare2、Ghidra、PyGhidra |
+| Web / OSINT | SQLMap、ffuf、feroxbuster、Node.js、PHP CLI、DNS/WHOIS、Playwright、Chromium |
+| PWN / 逆向 | GDB、GEF、gdbserver、ropper、one_gadget、seccomp-tools、多架构运行库、QEMU user/system mode、radare2、Ghidra、PyGhidra、WABT |
 | 密码学 | SageMath、fpylll、RsaCtfTool、CADO-NFS、flatter、PyTorch |
-| 取证 / 隐写 / Misc | tshark、Scapy、Volatility 3、zsteg、stegseek、7z、John、Hashcat、OCR 和文档解析 |
-| 移动端 | JADX CLI、Apktool、Androguard、ADB、Frida 客户端 |
+| 取证 / 隐写 / Misc | ripgrep、tshark、pcapfix、Scapy、Volatility 3、YARA、zsteg、stegseek、OutGuess、OpenCV、7z、John Jumbo、bkcrack、Hashcat、OCR 和 PDF 分析 |
+| 移动端 | JADX、Apktool、Androguard、DEX/Smali 工具、Unicorn、Qiling、unidbg、Android 签名工具、mitmproxy、ADB 和 Frida 客户端 |
 | 区块链 | forge、cast、anvil、solc-select、Slither、Web3.py |
 
 工具是否实际可用由 [`sandbox/tool-manifest.json`](sandbox/tool-manifest.json) 和构建验收确定，也可以直接检查镜像：
@@ -156,6 +165,24 @@ docker run --rm ctf-sandbox ctf-tools-check --json
 ```
 
 容器内的 `/tools.txt` 由同一清单生成。Android 动态分析需要外部设备或模拟器，跨架构二进制还可能需要对应运行库；题目提供的 Compose 环境由宿主环境管理器启动。
+
+检查器可用 `--category reverse --json` 只检查指定题型；输出中的 `scope` 会标明是否覆盖完整清单。必需工具缺失会使检查失败，可选工具缺失会单独报告。Python 模块的结果包含实际使用的解释器路径。
+
+Windows 宿主机从 PowerShell 运行容器时，可以使用 [`tools/ctf_sandbox.py`](tools/ctf_sandbox.py) 避免手工拼接 Docker 挂载参数。先创建独立的附件和工作目录，再使用唯一的运行标识和容器名称：
+
+```powershell
+uv run --no-sync python tools/ctf_sandbox.py start --run-id example-run --name example-solver --distfiles 'E:\CTF\distfiles' --workspace 'E:\CTF\workspace'
+uv run --no-sync python tools/ctf_sandbox.py exec --run-id example-run --name example-solver --command 'ctf-tools-check --category reverse --json'
+uv run --no-sync python tools/ctf_sandbox.py stop --run-id example-run --name example-solver
+```
+
+该入口会以只读方式挂载附件，并在执行和清理时核对运行标识。复杂 Bash 脚本可通过 `exec --script <宿主机脚本路径>` 传入，数据使用重复的 `--arg` 选项传给脚本的 `$1`、`$2` 等位置参数。脚本输入默认将 CRLF 行尾转换为 LF；确需保留原始字节时使用 `--raw-script`。脚本输入方式占用标准输入；需要交互输入时使用 `--command`。容器命令启用 `pipefail`，预期无匹配或 `head` 提前关闭管道时，应检查并明确处理对应退出状态。
+
+Ubuntu 的 OutGuess 0.4 在部分 JPEG 嵌入种子下的往返测试出现过字节差异；验收使用固定种子 `-s 1 -i 1`。对实际载荷应核对提取结果的完整性。
+
+需要附加进程或控制 ASLR 的调试任务，可按需给容器增加 `--cap-add SYS_PTRACE --security-opt seccomp=unconfined`。这些权限不是普通任务的默认要求。镜像包含 CUDA NVRTC；在支持 NVIDIA 容器运行时的宿主机上，可使用 `docker run --rm --gpus all ctf-sandbox hashcat -I` 检查 GPU 是否实际可用。GPU 是否可用仍取决于宿主机驱动和容器运行时，默认离线验收只要求 CPU 后端。
+
+移动逆向的题型覆盖、设备检查、重打包和验证范围见 [移动逆向工具链](docs/mobile-reverse.md)。修改镜像配置后需要重新构建镜像，已有镜像不会自动更新。
 
 ## 模型与认证配置
 
@@ -369,9 +396,20 @@ uv run ctf-msg --port 9400 "优先分析附件的输入校验，并检查现有�
 
 提示由运行中的 Coordinator 接收。未固定端口时，使用启动日志显示的实际消息端口。
 
+### 假设与脚本检查
+
+- Solver 可用 `report_experiment` 记录关键假设、实验范围和观察。明确的矛盾、候选被拒、同一假设连续三次不同实验没有新证据，或已登记假设在设定时间内没有报告新进展时，会安排后台复盘；这些是求解器报告，不会被自动认定为事实。正常推进的长计算不会因计时被中断。定时检查只覆盖已报告的假设。
+- `bash_checked` 先运行短自检，仅在退出码为 0 时运行依赖该检查的命令。两阶段使用同一沙箱但不同 Shell，不继承变量或工作目录；自检通过只证明它覆盖到的性质。Claude 后端的工具名带 `mcp__solver_checks__` 前缀。
+- Solver 可用 `report_candidate` 在本轮结束前立即上报候选及证据摘要。单题命令行和 Coordinator 会显示未验证状态，后续验证与题解不阻塞首次上报；该工具不会提交 Flag。
+- 不同模型来源并不自动证明证据独立。候选登记会保留各来源证据，模型提出相同值不会自动升级为独立验证。候选发现、协调器转发、命令行输出和平台确认时间分别记录；协调器收到消息不代表用户已经看到。
+
+独立的 Codex `CTF Agent Solver` 插件不经过上述项目内工具注册；插件使用相同项目的 `uv run --no-sync python -m tools.ctf_experiment` 将关键实验写入各自工作区，并依据返回的复盘提示继续调查。该 CLI 本身不会自动计时或推送子代理结果，插件协调者仍须检查消息并按技能规则发起复盘。
+
 ## 候选验证与平台提交
 
-Flag 默认不提交，`--no-submit` 会显式选择仅解题与验证流程。模型输出先登记为候选，再累计独立来源的验证结果；默认要求两个独立来源。需要时，程序启动新的验证会话和沙箱，单模型配置也可以进行复核。
+Flag 默认不提交，`--no-submit` 会显式选择仅解题与验证流程。模型输出先登记为候选；程序可启动新的复核会话和沙箱，但仅凭模型自述一致不会自动确认候选。平台接受了该具体值后，才记录为平台确认；平台仅表示题目之前已解时，不等于本次提交值正确。
+
+默认和 `--no-submit` 模式下，协调器仍可点击、输入、执行页面脚本、启动实例并与题目对话；项目提供的提交工具不会提交。浏览器操作、网页自身行为和求解沙箱中的网络请求不受提交开关控制，因此也可能触发网页的提交行为。启动日志会显示项目提交工具实际生效的模式。
 
 题解记录会区分候选、独立验证和平台确认。独立来源一致与平台实际接受各有对应证据；查看结果时同时关注验证状态和复现结果。
 
@@ -394,6 +432,8 @@ uv run ctf-solve `
 
 MCP 是按需配置的扩展。普通 Docker 解题流程可以先运行；提供 `--solver-mcp-config` 后，Claude、Codex 和 API Solver 可以共用专业分析工具。
 
+已有的 Streamable HTTP MCP 服务也可直接连接：在配置的 `servers` 下，将对应服务写为 `{"url": "http://127.0.0.1:端口/mcp"}`，可选 `headers` 对象。网关只关闭客户端连接，不管理外部服务进程；stdio 配置仍使用 `command` 和 `args`。
+
 ### 启用步骤
 
 1. 按各工具自己的运行要求准备 IDA/idalib、Java/JADX、Kali 服务和所需 Python 环境。
@@ -408,6 +448,7 @@ MCP 是按需配置的扩展。普通 Docker 解题流程可以先运行；提�
 | IDA | `MCP/IDA Professional 9.3/` 为工具目录；配置 `IDADIR` 及可用的 `idalib-mcp` 命令，并准备有效授权和 idalib 运行环境。服务安装细节见 [ida-pro-mcp](https://github.com/mrexodia/ida-pro-mcp)。 |
 | JADX | GUI JAR 位于 `MCP/jadx/jadx-gui-1.5.5-win/lib/`，插件 JAR 位于 `MCP/jadx/`，MCP 服务在 `MCP/jadx/jadx-mcp-server/`；需要 Java、插件和一致的端口配置。 |
 | Kali | 服务端与客户端源码位于 `MCP/MCP-Kali-Server/`；Kali 中需要已安装所调用的安全工具。 |
+| REA | `servers.rea` 指向本机 REA MCP 的 Node 命令和 `rea.mjs mcp`；按选用的 Native 或 Android provider 配置 IDA/Ghidra、JDK 和 JADX MCP JAR。可复制本机已有 REA MCP 配置中的命令、参数及所需环境变量。 |
 
 JADX 的 `jadx_gui.command` 指向 Java，参数中的 JAR 路径指向 GUI，保留 `{file}` 占位符以加载本题 APK。MCP 服务可以按模板通过 `uv --directory ... run jadx_mcp_server.py --jadx-port 8650` 启动；该脚本包含依赖声明。确认 JADX 已加载提供的 AI MCP 插件，插件端口与 `--jadx-port` 一致。
 
@@ -443,7 +484,21 @@ uv run ctf-solve --platform local `
 
 网关在 `.runtime/solver-mcp/` 为分析准备附件，识别 APK 和常见本机二进制格式。归档展开默认限制为 2 层、2 GiB 和 10,000 个条目；IDA 默认并发 4 个会话，参数可在 JSON 中调整。
 
-Solver 通过 `list_analysis_tools` 查看可用工具，通过 `call_analysis_tool` 调用，通过 `analysis_status` 查看状态。IDA/JADX 调用使用返回的 `file_id`，绑定本题对应文件和会话。JADX GUI 按题目串行使用，并在 Manifest 匹配 APK 后开放工具；Kali 连接失败时，其工具会显示不可用，现有 Docker 工具仍可使用。
+Solver 通过 `list_analysis_tools` 查看可用工具，通过 `call_analysis_tool` 调用，通过 `analysis_status` 查看状态。IDA/JADX/REA 调用使用返回的 `file_id`，绑定本题对应文件；Kali 不需要文件 ID。JADX GUI 按题目串行使用，并在 Manifest 匹配 APK 后开放工具；服务连接失败时对应工具不可用，现有 Docker 工具仍可使用。
+
+项目网关的 Kali 调用默认以 `kali_tool_timeout_seconds: 20` 限制包括排队在内的外层等待，超时后默认冷却 60 秒，可在 MCP JSON 中调整 `kali_timeout_cooldown_seconds`。超时不代表远端命令已经停止；涉及一次性操作时先检查实际结果，不自动重放。Codex 插件直接调用的 Kali MCP 使用 Codex 自己的配置，不经过此网关。
+
+REA 使用网关私有的 stdio 进程，不接受共享 HTTP 服务，以避免其他客户端切换其当前目标。网关开放只读 Native 静态分析、APK 检查，以及 Android 模拟器上的 Frida 会话。Native 和 APK 静态工具按文件 ID 与 SHA-256 绑定；目标切换会关闭之前的 REA Native 会话。工具输出按网关现有长度限制截断，不能将截断结果视为完整证据。
+
+Android 动态分析可在配置文件中设置 `android_runtime`，指定 emulator、SDK、AVD、ADB、Frida server 和 REA 使用的 Frida 客户端。Solver 需要时通过 `list_analysis_tools` 发现 `android_runtime.start_android_runtime`，使用 APK 的 `file_id` 通过 `call_analysis_tool` 按需启动；工具等待系统启动、检查架构和版本并验证 Frida 连接，返回设备 serial。使用完毕调用 `android_runtime.stop_android_runtime`；题目释放或网关正常关闭时也会清理所属实例，Windows 下所属进程退出时由 Job Object 清理子进程。工具使用只读 AVD，关闭 Wi-Fi 和移动数据并设置 IPv4/IPv6 出站防火墙，不会停止其他任务的模拟器；端口已占用时返回错误。`REA_ADB_PATH` 可在 REA 的 `env` 中设置，应与运行环境的 ADB 一致。Solver 使用 APK 的 `file_id` 调用 `install_adb_package` 安装题目附件（不会覆盖已安装包），以 `serial` 和包名调用 `start_adb_app`、`read_adb_logcat` 或 `capture_adb_screen`。日志限定目标进程；截图结果提供 `capture_id`，使用 `read_capture_chunk` 取得 base64 分块并写入 solver 工作区。安装后文件必须与题目 APK 字节完全一致，暂不支持拆分 APK。
+
+Frida 使用 `rea.list_frida_devices` 查找设备，再以 `device_id`、`program`（Android 包名）和 `mode`（`attach` 或 `spawn`）调用 `rea.start_frida_session`。两种模式都传包名，网关核验已安装 APK 的 SHA-256，attach 时通过包名查找唯一 PID。后续使用返回的 `session_id` 调用脚本、状态、恢复和关闭工具。脚本仅支持 inline；Frida Java bridge 如有需要须先打包到脚本。会话只属于对应题目和文件，释放题目或关闭网关时尝试关闭会话。自行连接外部设备时，其环境由运行者负责。
+
+Native 工具还包括调用图、批量反编译与调用目标解析。需要分页时，可向 `inspect_android_package` 指定 `detail: summary`，或使用分析结果返回的 evidence ID 调用 `inspect_analysis_view`；网关仅允许读取同一题目、文件和 REA 会话产生的证据。已运行的 ctf-agent 不会自动加载代码变更，需要新启动进程。
+
+`rea_full` 通过独立的 REA 进程提供完整 Windows 工具目录；配置 `servers.rea_linux` 后，`rea_linux` 同样提供 Linux REA 工具目录。每个 solver 工作区使用独立会话，题目结束时关闭。通过 `list_analysis_tools` 的 `full_rea_servers[服务名].tool_names` 查看工具名称，然后使用 `call_analysis_tool` 选择 `server: rea_full` 或 `rea_linux`，调用 `describe_tool` 并传入 `{"name":"工具名"}` 查看完整参数，再按原始 schema 调用工具。工具目录一致不代表每项能力已安装或当前 provider 支持，应检查实际返回的能力状态。
+
+两个完整接口接受 REA 原生参数，可访问对应宿主系统和 REA 可见的进程、设备、网络及文件；它们不受上述受管 `rea` 接口的文件 ID、设备或只读限制。路径参数中的 `/challenge/workspace` 和 `/challenge/distfiles` 自动映射到当前 solver 的目录；其他绝对路径按对应 REA 宿主解释。大型结果完整保存在 solver 工作区 `.rea-results/`，返回的 `result_artifact` 可从容器读取；对于 REA 保留的证据，也可以使用 `inspect_analysis_view` 分页。命令或脚本字符串内部的路径不会自动转换。
 
 ## 知识库与方法沉淀
 
@@ -543,11 +598,13 @@ uv run ctf-writeup backfill --run-id YOUR_RUN_ID --upgrade-format --challenge yo
 | --- | --- | --- |
 | `SOLVER_ATTEMPT_TIMEOUT_SECONDS` | `1800` | 单轮 Solver 时间上限，秒 |
 | `SOLVER_COORDINATOR_REQUEST_TIMEOUT_SECONDS` | `300` | Solver 等待协调器回复的单次时间上限，秒 |
+| `HYPOTHESIS_REVIEW_INTERVAL_SECONDS` | `300` | 已报告假设无新进展时请求复盘的间隔，秒；`0` 关闭定时复盘 |
+| `HYPOTHESIS_REVIEW_TIMEOUT_SECONDS` | `60` | 每次后台复盘的时间上限，秒 |
 | `COORDINATOR_CATALOG_REFRESH_INTERVAL_SECONDS` | `120` | 浏览器模式周期复查目录的间隔，秒；`0` 关闭周期复查，解题触发及未完成扫描重试仍然有效 |
 | `SOLVER_MAX_TOOL_STEPS_PER_ATTEMPT` | `160` | 单轮工具步骤上限 |
 | `SOLVER_MAX_COST_USD` | `15` | Solver 成本预算，美元 |
 | `MAX_ATTEMPTS_PER_CHALLENGE` | `5` | 每模型最多尝试轮次 |
-| `FLAG_VERIFICATION_QUORUM` | `2` | 候选确认所需独立来源数 |
+| `FLAG_VERIFICATION_QUORUM` | `2` | 处理明确标注的独立复核结果时要求的来源数；模型相同答案不会自动形成独立来源 |
 | `COORDINATOR_DECISION_TIMEOUT_SECONDS` | `180` | Coordinator 回合超时，设为 `0` 可关闭 |
 | `PREPARATION_CONCURRENCY` | `4` | 未通过 CLI 覆盖时的资源准备并发 |
 | `CONTAINER_MEMORY_LIMIT` | `16g` | 每个 Solver 容器的内存限制 |

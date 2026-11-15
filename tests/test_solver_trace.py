@@ -33,7 +33,7 @@ async def test_trace_only_marks_exact_confirmed_submission(display, confirmed_fl
     toolset = TracingToolset(
         wrapped=SimpleNamespace(call_tool=call_tool),
         tracer=tracer,
-        loop_detector=SimpleNamespace(check=lambda *_args: None),
+        loop_detector=SimpleNamespace(observe=lambda *_args: None),
         step_counter=[0],
     )
     ctx = SimpleNamespace(deps=SimpleNamespace(confirmed_flag=confirmed_flag, message_bus=None))

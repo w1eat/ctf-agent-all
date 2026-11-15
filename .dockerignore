@@ -1,0 +1,10 @@
+*
+!sandbox/
+sandbox/*
+!sandbox/Dockerfile.sandbox
+!sandbox/*.lock
+!sandbox/*.py
+!sandbox/tool-manifest.json
+!sandbox/fixtures/
+sandbox/fixtures/*
+!sandbox/fixtures/TestActivity.apk

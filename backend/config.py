@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     coordinator_trace_raw_progress: bool = False
     solver_attempt_timeout_seconds: int = 1800
     solver_coordinator_request_timeout_seconds: int = 300
+    hypothesis_review_interval_seconds: int = 300  # 0 disables time-based review.
+    hypothesis_review_timeout_seconds: int = 60
     solver_max_tool_steps_per_attempt: int = 160
     solver_max_cost_usd: float = 15.0
     flag_verification_quorum: int = 2
@@ -83,6 +85,7 @@ class Settings(BaseSettings):
         "preparation_concurrency",
         "solver_attempt_timeout_seconds",
         "solver_coordinator_request_timeout_seconds",
+        "hypothesis_review_timeout_seconds",
         "solver_max_tool_steps_per_attempt",
         "flag_verification_quorum",
         "writeup_timeout_seconds",
@@ -94,7 +97,7 @@ class Settings(BaseSettings):
             raise ValueError("must be a positive integer")
         return value
 
-    @field_validator("coordinator_decision_timeout_seconds", "coordinator_catalog_refresh_interval_seconds")
+    @field_validator("coordinator_decision_timeout_seconds", "coordinator_catalog_refresh_interval_seconds", "hypothesis_review_interval_seconds")
     @classmethod
     def non_negative_coordinator_timeout(cls, value: int) -> int:
         if value < 0:

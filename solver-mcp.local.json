@@ -7,6 +7,23 @@
   "connect_timeout_seconds": 90,
   "tool_timeout_seconds": 300,
   "jadx_ready_timeout_seconds": 180,
+  "android_runtime": {
+    "emulator": "E:\\REA_Android\\android-sdk\\emulator\\emulator.exe",
+    "sdk_root": "E:\\REA_Android\\android-sdk",
+    "avd_home": "E:\\REA_Android\\ctf-agent-avd",
+    "avd_name": "CTF_Agent_Android11",
+    "avdmanager": "E:\\REA_Android\\android-sdk\\cmdline-tools\\latest\\bin\\avdmanager.bat",
+    "system_image": "system-images;android-30;google_apis;x86_64",
+    "java_home": "E:\\code\\java\\jdk-21.0.7",
+    "adb": "E:\\REA_Android\\platform-tools\\adb.exe",
+    "port": 5564,
+    "boot_timeout_seconds": 300,
+    "frida_server": "E:\\REA_Android\\frida-android\\frida-server-17.23.2-android-x86_64",
+    "frida_abi": "x86_64",
+    "frida_client_package": "C:\\Users\\15528\\AppData\\Roaming\\npm\\node_modules\\rea-agents\\node_modules\\frida\\package.json",
+    "frida_client_module": "C:\\Users\\15528\\AppData\\Roaming\\npm\\node_modules\\rea-agents\\node_modules\\frida",
+    "node": "E:\\code\\nodejs\\node.exe"
+  },
   "jadx_gui": {
     "command": "E:\\code\\java\\jdk-21.0.7\\bin\\java.exe",
     "args": [
@@ -21,7 +38,11 @@
       "env": {
         "IDADIR": "E:\\CTF\\ctf\\reverse\\IDA Professional 9.3"
       },
-      "args": ["--stdio", "--max-workers", "4"]
+      "args": [
+        "--stdio",
+        "--max-workers",
+        "4"
+      ]
     },
     "jadx": {
       "command": "uv",
@@ -41,6 +62,29 @@
         "--server",
         "http://192.168.218.128:5000"
       ]
+    },
+    "rea_linux": {
+      "command": "C:\\Windows\\System32\\wsl.exe",
+      "args": ["-d", "REA-Linux", "-u", "root", "--exec", "/opt/rea-linux-mcp"]
+    },
+    "rea": {
+      "command": "E:\\code\\nodejs\\node.exe",
+      "args": [
+        "C:\\Users\\15528\\AppData\\Roaming\\npm\\node_modules\\rea-agents\\scripts\\rea.mjs",
+        "mcp"
+      ],
+      "env": {
+        "GHIDRA_INSTALL_DIR": "E:\\华为杯\\AGENT\\Rea\\tools\\ghidra_12.1.4_PUBLIC",
+        "REA_ADB_PATH": "E:\\华为杯\\AGENT\\Rea\\tools\\platform-tools\\adb.exe",
+        "REA_APKTOOL_COMMAND": "E:\\华为杯\\AGENT\\Rea\\tools\\apktool\\apktool.cmd",
+        "REA_TSHARK_COMMAND": "E:\\华为杯\\AGENT\\Rea\\tools\\wireshark\\tshark.exe",
+        "REA_CAPINFOS_COMMAND": "E:\\华为杯\\AGENT\\Rea\\tools\\wireshark\\capinfos.exe",
+        "REA_WABT_BIN_DIRECTORY": "E:\\华为杯\\AGENT\\Rea\\tools\\wabt-1.0.42\\bin",
+        "JAVA_HOME": "E:\\code\\java\\jdk-21.0.7",
+        "REA_ANALYSIS_PROVIDER": "ida",
+        "REA_IDA_MCP_CONFIG": "E:\\华为杯\\AGENT\\Rea\\ida-mcp.json",
+        "REA_JADX_MCP_JAR": "E:\\华为杯\\AGENT\\Rea\\tools\\jadx\\jadx-headless-mcp-0.7.1-all.jar"
+      }
     }
   }
 }

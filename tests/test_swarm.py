@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from types import MethodType
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -18,7 +18,6 @@ from backend.solver_base import (
     FLAG_FOUND,
     GAVE_UP,
     QUOTA_ERROR,
-    VERIFIED,
     SolverResult,
 )
 
@@ -31,6 +30,7 @@ class FakeSolver:
     def __init__(self, model_spec: str, results: list[SolverResult], delay: float = 0) -> None:
         self.model_spec = model_spec
         self.agent_name = model_spec
+        self.deps = SimpleNamespace(role="")
         self.sandbox = None
         self.results = list(results)
         self.delay = delay
@@ -284,7 +284,7 @@ async def test_zero_work_quota_handoff_does_not_consume_fallback_attempts(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_single_solver_candidate_requires_fresh_verifier(tmp_path, monkeypatch):
+async def test_matching_model_report_does_not_prove_independent_verification(tmp_path, monkeypatch):
     swarm = make_swarm(tmp_path, ["model"], attempts=1)
     proposer = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{ok}")])
     verifier = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{ok}")])
@@ -294,10 +294,13 @@ async def test_single_solver_candidate_requires_fresh_verifier(tmp_path, monkeyp
     final = await swarm.run()
 
     assert final is not None
-    assert final.status == VERIFIED
+    assert final.status == CANDIDATE_FOUND
     assert final.flag == "FLAG{ok}"
     assert proposer.calls == 1
     assert verifier.calls == 1
+    record = swarm.candidate_registry.records["FLAG{ok}"]
+    assert record.accepted_sources == set()
+    assert record.inconclusive_sources == {"model", "model#verifier"}
 
 
 @pytest.mark.asyncio
@@ -350,22 +353,40 @@ async def test_verifier_errors_preserve_candidate_and_cleanup(tmp_path, monkeypa
     await swarm._run_independent_verifier("model", "FLAG{ok}")
     record = swarm.candidate_registry.records["FLAG{ok}"]
     assert not record.rejected_sources
-    assert record.inconclusive_sources == (set() if failure_at == "stop" else {"model#verifier"})
-    assert record.accepted_sources == ({"model#verifier"} if failure_at == "stop" else set())
+    assert record.inconclusive_sources == {"model#verifier"}
+    assert record.accepted_sources == set()
     assert verifier.stopped == (failure_at != "create")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "flag"), [(CANDIDATE_FOUND, "FLAG{different}"), ("rejected_candidate", None)])
-async def test_explicit_verifier_rejection_is_preserved(tmp_path, monkeypatch, status, flag):
+async def test_explicit_verifier_rejection_is_preserved(tmp_path, monkeypatch):
     swarm = make_swarm(tmp_path, ["model"])
     swarm.candidate_registry.propose("FLAG{ok}", "model")
-    verifier = FakeSolver("model", [result(status, flag=flag)])
+    verifier = FakeSolver("model", [result("rejected_candidate")])
     monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: verifier)
     await swarm._run_independent_verifier("model", "FLAG{ok}")
     record = swarm.candidate_registry.records["FLAG{ok}"]
     assert record.rejected_sources == {"model#verifier"}
     assert not record.inconclusive_sources
+
+
+@pytest.mark.asyncio
+async def test_different_verifier_candidate_is_reported_without_rejecting_original(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"])
+    swarm.candidate_registry.propose("FLAG{original}", "model")
+    reported = []
+    swarm.on_candidate = lambda flag, source: reported.append((flag, source))
+    verifier = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{different}")])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: verifier)
+
+    await swarm._run_independent_verifier("model", "FLAG{original}")
+
+    original = swarm.candidate_registry.records["FLAG{original}"]
+    assert original.inconclusive_sources == {"model#verifier"}
+    assert not original.rejected_sources
+    assert "does not reject the original" in original.evidence_by_source["model#verifier"][-1]
+    assert reported == [("FLAG{different}", "model#verifier")]
+    assert swarm.candidate_registry.records["FLAG{different}"].verification_count == 0
 
 
 @pytest.mark.asyncio
@@ -447,4 +468,293 @@ async def test_candidate_writeup_queues_before_independent_verification(tmp_path
 
     release_verifier.set()
     final = await asyncio.wait_for(running, 2)
-    assert final is not None and final.status == VERIFIED
+    assert final is not None and final.status == CANDIDATE_FOUND
+
+
+@pytest.mark.asyncio
+async def test_candidate_is_reported_before_writeup_and_verification(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    proposer = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{early}")])
+    verifier = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{early}")])
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    swarm.coordinator_inbox = asyncio.Queue()
+    reported = []
+    swarm.on_candidate = lambda flag, source: reported.append((flag, source))
+    writeup_started = asyncio.Event()
+    release_writeup = asyncio.Event()
+
+    class PausedWriteup:
+        async def record_and_schedule(self, *args, **kwargs):
+            writeup_started.set()
+            await release_writeup.wait()
+
+    swarm.writeup_manager = PausedWriteup()
+    running = asyncio.create_task(swarm.run())
+    try:
+        await asyncio.wait_for(writeup_started.wait(), 1)
+        assert reported == [("FLAG{early}", "model")]
+        message = swarm.coordinator_inbox.get_nowait()
+        assert "FLAG{early}" in message and "unverified" in message
+        assert swarm.candidate_registry.records["FLAG{early}"].verification_count == 0
+        assert verifier.calls == 0
+    finally:
+        release_writeup.set()
+    final = await asyncio.wait_for(running, 2)
+    assert final is not None and final.status == CANDIDATE_FOUND
+
+
+@pytest.mark.asyncio
+async def test_streamed_candidate_is_reported_before_solver_finishes(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    swarm.coordinator_inbox = asyncio.Queue()
+    reported = []
+    swarm.on_candidate = lambda flag, source: reported.append((flag, source))
+    streamed = asyncio.Event()
+    release_solver = asyncio.Event()
+    verifier_started = asyncio.Event()
+
+    class StreamingSolver(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            self.calls += 1
+            assert await swarm._make_candidate_fn("model")("FLAG{stream}", "target response") == (
+                "Candidate reported as unverified."
+            )
+            streamed.set()
+            await release_solver.wait()
+            return result(CANDIDATE_FOUND, flag="FLAG{stream}")
+
+    proposer = StreamingSolver("model", [])
+    class StreamingVerifier(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            verifier_started.set()
+            return await super().run_until_done_or_gave_up()
+
+    verifier = StreamingVerifier("model", [result(CANDIDATE_FOUND, flag="FLAG{stream}")])
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    running = asyncio.create_task(swarm.run())
+    try:
+        await asyncio.wait_for(streamed.wait(), 1)
+        await asyncio.wait_for(verifier_started.wait(), 1)
+        assert not running.done() and not release_solver.is_set()
+        assert reported == [("FLAG{stream}", "model")]
+        assert "FLAG{stream}" in swarm.coordinator_inbox.get_nowait()
+        record = swarm.candidate_registry.records["FLAG{stream}"]
+        assert record.verification_count == 0
+        assert record.evidence_by_source["model"] == ["target response"]
+    finally:
+        release_solver.set()
+    final = await asyncio.wait_for(running, 2)
+    assert final is not None and final.status == CANDIDATE_FOUND
+    assert reported == [("FLAG{stream}", "model")]
+
+
+@pytest.mark.asyncio
+async def test_candidate_delivery_does_not_wait_for_message_bus(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"])
+    swarm.coordinator_inbox = asyncio.Queue()
+    reported = []
+    swarm.on_candidate = lambda flag, source: reported.append((flag, source))
+    swarm.on_candidate_is_user_delivery = True
+    release_bus = asyncio.Event()
+
+    async def blocked_bus(*args, **kwargs):
+        await release_bus.wait()
+
+    monkeypatch.setattr(swarm.message_bus, "post_event", blocked_bus)
+    delivery = asyncio.create_task(swarm._announce_candidate(
+        "FLAG{early}", "model", evidence=("local checker accepted",),
+    ))
+    try:
+        await asyncio.sleep(0)
+        assert reported == [("FLAG{early}", "model")]
+        assert "local checker accepted" in swarm.coordinator_inbox.get_nowait()
+        record = swarm.candidate_registry.records["FLAG{early}"]
+        assert record.created_at <= record.user_notified_at <= record.coordinator_forwarded_at
+        assert record.platform_confirmed_at is None
+        assert not delivery.done()
+    finally:
+        release_bus.set()
+        await delivery
+
+
+@pytest.mark.asyncio
+async def test_rejected_candidate_starts_review_while_main_solver_continues(tmp_path, monkeypatch):
+    from backend.hypothesis_tracking import HypothesisTracker
+    from backend.tools.hypothesis import do_report_experiment
+
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    review_started = asyncio.Event()
+    release_main = asyncio.Event()
+
+    class MainSolver(FakeSolver):
+        def __init__(self):
+            super().__init__("model", [])
+            self.hypothesis_tracker = HypothesisTracker()
+
+        async def run_until_done_or_gave_up(self):
+            await do_report_experiment(
+                self.hypothesis_tracker, swarm.message_bus, "model", "primary_analysis",
+                hypothesis_id="first-curve", claim="first curve is relevant", test_id="candidate-1",
+                outcome="candidate_rejected", observation="checker rejected one value",
+                scope="only candidate 1",
+            )
+            await release_main.wait()
+            return result(GAVE_UP)
+
+    class ReviewingSolver(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            assert "candidate does not refute the whole clue" in self.last_insights
+            assert "checker rejected one value" in self.last_insights
+            review_started.set()
+            return result(GAVE_UP)
+
+    main = MainSolver()
+    reviewer = ReviewingSolver("model", [])
+    created = iter([main, reviewer])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    running = asyncio.create_task(swarm.run())
+    try:
+        await asyncio.wait_for(review_started.wait(), 2)
+        assert not release_main.is_set() and not running.done()
+    finally:
+        release_main.set()
+        await asyncio.wait_for(running, 2)
+    assert reviewer.stopped
+
+
+@pytest.mark.asyncio
+async def test_identical_intermediate_evidence_does_not_confirm_offcuts_candidate(tmp_path, monkeypatch):
+    shared = ("historical receipt contains handoff_id; final authentication not tested",)
+    candidate = SolverResult("FLAG{intermediate}", CANDIDATE_FOUND, "extracted field", 1, 0.01, "", evidence=shared)
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    created = iter([FakeSolver("model", [candidate]), FakeSolver("model", [candidate])])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    final = await swarm.run()
+    assert final is not None and final.status == CANDIDATE_FOUND
+    assert not swarm.candidate_registry.verified(candidate.flag)
+    assert "independence" in final.findings_summary
+
+
+@pytest.mark.asyncio
+async def test_timed_stagnation_starts_review_without_stopping_main_solver(tmp_path, monkeypatch):
+    from backend.hypothesis_tracking import HypothesisTracker
+
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    swarm.settings.hypothesis_review_interval_seconds = 0.1
+    review_started = asyncio.Event()
+    release_main = asyncio.Event()
+
+    class MainSolver(FakeSolver):
+        def __init__(self):
+            super().__init__("model", [])
+            self.hypothesis_tracker = HypothesisTracker()
+
+        async def run_until_done_or_gave_up(self):
+            self.hypothesis_tracker.record(
+                source="model", hypothesis_id="layout", claim="layout is correct", test_id="initial",
+                outcome="progress", observation="partial layout", scope="local build",
+            )
+            await release_main.wait()
+            return result(GAVE_UP)
+
+    class ReviewingSolver(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            assert "No new progress" in self.last_insights
+            review_started.set()
+            return result(GAVE_UP)
+
+    main = MainSolver()
+    reviewer = ReviewingSolver("model", [])
+    created = iter([main, reviewer])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    running = asyncio.create_task(swarm.run())
+    try:
+        await asyncio.wait_for(review_started.wait(), 2)
+        assert not swarm.cancel_event.is_set() and not running.done()
+    finally:
+        release_main.set()
+        await asyncio.wait_for(running, 2)
+
+
+@pytest.mark.asyncio
+async def test_platform_confirmation_during_verification_is_returned(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    proposer = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{ok}")])
+
+    class ConfirmingVerifier(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            swarm.record_confirmed_flag("FLAG{ok}")
+            return result(FLAG_FOUND, flag="FLAG{ok}")
+
+    verifier = ConfirmingVerifier("model", [])
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    final = await swarm.run()
+    assert final is not None and final.status == FLAG_FOUND and final.flag == "FLAG{ok}"
+    record = swarm.candidate_registry.records["FLAG{ok}"]
+    assert record.platform_confirmed_at is not None
+
+
+@pytest.mark.asyncio
+async def test_verifier_streams_new_candidate_with_its_own_identity(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    reported = []
+    swarm.on_candidate = lambda flag, source: reported.append((flag, source))
+    proposer = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{first}")])
+
+    class StreamingVerifier(FakeSolver):
+        report_candidate = None
+
+        async def run_until_done_or_gave_up(self):
+            await self.report_candidate("FLAG{second}", "alternative checker output")
+            return result(GAVE_UP)
+
+    verifier = StreamingVerifier("model", [])
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: next(created))
+    await swarm.run()
+    assert reported == [("FLAG{first}", "model"), ("FLAG{second}", "model#verifier")]
+    assert set(swarm._verification_tasks) == {"FLAG{first}"}
+
+
+@pytest.mark.asyncio
+async def test_rejection_before_candidate_report_keeps_platform_timestamp(tmp_path):
+    swarm = make_swarm(tmp_path, ["model"])
+    await swarm.record_rejected_candidate("FLAG{late}", "platform rejected")
+    assert not await swarm._announce_candidate("FLAG{late}", "model")
+    record = swarm.candidate_registry.records["FLAG{late}"]
+    assert record.platform_rejected_at is not None
+    assert record.rejected_sources == {"platform"}
+
+
+@pytest.mark.asyncio
+async def test_failed_candidate_delivery_can_be_retried(tmp_path):
+    swarm = make_swarm(tmp_path, ["model"])
+
+    def failed(_flag, _source):
+        raise OSError("output unavailable")
+
+    swarm.on_candidate = failed
+    report = swarm._make_candidate_fn("model")
+    assert "No live candidate delivery" in await report("FLAG{retry}", "observed response")
+    delivered = []
+    swarm.on_candidate = lambda flag, source: delivered.append((flag, source))
+    assert await report("FLAG{retry}", "observed response") == "Candidate reported as unverified."
+    assert delivered == [("FLAG{retry}", "model")]
+
+
+@pytest.mark.asyncio
+async def test_candidate_timing_uses_coordinator_trace_after_solver_finishes(tmp_path):
+    swarm = make_swarm(tmp_path, ["model"])
+    events = []
+    swarm.event_tracer = SimpleNamespace(event=lambda name, **fields: events.append((name, fields)))
+    swarm.coordinator_inbox = asyncio.Queue()
+    await swarm._announce_candidate("FLAG{late}", "model")
+    swarm.record_confirmed_flag("FLAG{late}")
+    assert [fields["stage"] for _, fields in events] == ["candidate_reported", "platform_confirmed"]
+    assert events[0][1]["coordinator_forwarded_at"] is not None
+    assert events[0][1]["user_notified_at"] is None
+    assert events[1][1]["platform_confirmed_at"] is not None
+    assert "FLAG{late}" not in repr(events)

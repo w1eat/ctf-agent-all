@@ -15,7 +15,7 @@ async def list_analysis_tools(ctx: RunContext[SolverDeps]) -> str:
     gateway = ctx.deps.analysis_gateway
     if not gateway:
         return "Solver MCP is not enabled for this run."
-    result = await gateway.list_analysis_tools(ctx.deps.challenge_name)
+    result = await gateway.list_analysis_tools(ctx.deps.challenge_name, workspace_dir=ctx.deps.workspace_dir)
     return json.dumps(result, ensure_ascii=False, default=str)
 
 
@@ -26,12 +26,12 @@ async def call_analysis_tool(
     arguments: dict[str, Any] | None = None,
     file_id: str = "",
 ) -> str:
-    """Call a discovered IDA, JADX, or Kali MCP tool for this challenge."""
+    """Call a discovered IDA, JADX, Kali, or REA MCP tool for this challenge."""
     gateway = ctx.deps.analysis_gateway
     if not gateway:
         return "Solver MCP is not enabled for this run."
     result = await gateway.call_analysis_tool(
-        ctx.deps.challenge_name, server, tool_name, arguments or {}, file_id
+        ctx.deps.challenge_name, server, tool_name, arguments or {}, file_id, workspace_dir=ctx.deps.workspace_dir
     )
     return json.dumps(result, ensure_ascii=False, default=str)
 

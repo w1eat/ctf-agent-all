@@ -29,6 +29,7 @@ sympy
 torch
 tqdm
 unicorn
+setuptools==80.9.0
 volatility3
 web3
 z3-solver

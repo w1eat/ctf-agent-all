@@ -1,6 +1,7 @@
 """SDK-agnostic tool logic — pure async functions, no Pydantic AI types."""
 
 import json
+import logging
 import shlex
 import tempfile
 from pathlib import Path
@@ -8,6 +9,25 @@ from pathlib import Path
 import httpx
 
 MAX_OUTPUT = 24_000
+logger = logging.getLogger(__name__)
+_REJECTION_REVIEW = (
+    "\n[review] This verdict concerns the exact submitted candidate. "
+    "Recheck its derivation and a competing explanation; do not discard an entire clue solely from this result."
+)
+
+
+def exact_flag_confirmed(platform, challenge_name: str, flag: str, status: str) -> bool:
+    """An already-solved challenge alone does not confirm the submitted value."""
+    if status == "correct":
+        return True
+    if status == "already_solved":
+        getter = getattr(platform, "get_confirmed_flag", None)
+        if callable(getter):
+            try:
+                return getter(challenge_name) == flag.strip()
+            except Exception:
+                logger.warning("Could not check the previously confirmed flag for %s", challenge_name, exc_info=True)
+    return False
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
@@ -77,7 +97,7 @@ async def do_list_files(sandbox, path: str = "/challenge/distfiles") -> str:
     return out or f"{path} is empty."
 
 
-async def do_submit_flag(platform, challenge_name: str, flag: str) -> tuple[str, bool]:
+async def do_submit_flag(platform, challenge_name: str, flag: str, rejection_fn=None) -> tuple[str, bool]:
     """Submit a flag. Returns (display_message, is_confirmed)."""
     flag = flag.strip()
     if not flag:
@@ -92,8 +112,19 @@ async def do_submit_flag(platform, challenge_name: str, flag: str) -> tuple[str,
 
     try:
         result = await platform.submit_flag(challenge_name, flag)
-        is_confirmed = result.status in ("correct", "already_solved")
-        return result.display, is_confirmed
+        is_confirmed = exact_flag_confirmed(platform, challenge_name, flag, result.status)
+        if result.status == "incorrect" and rejection_fn is not None:
+            try:
+                await rejection_fn(flag, result.display)
+            except Exception:
+                logger.exception("Could not record rejected candidate")
+        display = result.display + (_REJECTION_REVIEW if result.status == "incorrect" else "")
+        if result.status == "already_solved" and not is_confirmed:
+            display = (
+                "SUBMISSION_OUTCOME_UNKNOWN — " + display
+                + " The solved state does not confirm this exact candidate."
+            )
+        return display, is_confirmed
     except Exception as e:
         return f"submit_flag error: {e}", False
 
@@ -121,7 +152,10 @@ async def do_submit_artifact(platform, sandbox, challenge_name: str, files: dict
             if len(data.encode("utf-8")) > 1_000_000:
                 raise ValueError("Artifact exceeds 1 MB")
             fields[name] = data
-        with tempfile.TemporaryDirectory(prefix="ctf-submit-") as directory:
+        staging_root = getattr(getattr(platform, "browser", None), "download_dir", None)
+        if uploads and staging_root is not None:
+            Path(staging_root).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="ctf-submit-", dir=str(staging_root) if uploads and staging_root else None) as directory:
             staged = {}
             for index, (name, path) in enumerate(uploads.items()):
                 if not path.startswith("/challenge/workspace/") or ".." in path.split("/"):
@@ -141,14 +175,26 @@ async def do_submit_artifact(platform, sandbox, challenge_name: str, files: dict
 
 
 async def do_confirm_submission(
-    platform, challenge_name: str, flag: str, accepted: bool, reason: str
+    platform, challenge_name: str, flag: str, accepted: bool, reason: str, rejection_fn=None
 ) -> tuple[str, bool]:
     """Record an Agent judgment after browser evidence was returned."""
     if not getattr(platform, "browser_submission", False):
         return "Flag confirmation is disabled for this platform.", False
     try:
         result = await platform.confirm_submission(challenge_name, flag, accepted, reason)
-        return result.display, result.status in ("correct", "already_solved")
+        if result.status == "incorrect" and rejection_fn is not None:
+            try:
+                await rejection_fn(flag, result.display)
+            except Exception:
+                logger.exception("Could not record rejected candidate")
+        display = result.display + (_REJECTION_REVIEW if result.status == "incorrect" else "")
+        is_confirmed = accepted and exact_flag_confirmed(platform, challenge_name, flag, result.status)
+        if result.status == "already_solved" and not is_confirmed:
+            display = (
+                "SUBMISSION_OUTCOME_UNKNOWN — " + display
+                + " The solved state does not confirm this exact candidate."
+            )
+        return display, is_confirmed
     except Exception as e:
         return f"confirm_submission error: {e}", False
 

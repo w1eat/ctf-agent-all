@@ -58,6 +58,8 @@ class PendingSubmission:
     flag: str
     submitted_at: float
     initial_evidence: str
+    turn_id: str = ""
+    page_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,24 @@ class SubmissionConfirmation:
     success_markers: tuple[str, ...]
     failure_markers: tuple[str, ...]
     confirmed_at: float
+
+
+@dataclass(frozen=True)
+class InteractiveTurn:
+    turn_id: str
+    challenge_id: str
+    reply: str
+    page_url: str
+    observed_at: float
+
+
+@dataclass(frozen=True)
+class PendingInteractive:
+    page_url: str
+    baseline_reply_count: int
+    baseline_last_reply: str
+    requested_at: float
+    baseline_reply_sha256: str = ""
 
 
 class PlaywrightToolDiscoveryError(RuntimeError):
@@ -550,7 +570,13 @@ class BrowserAutoPlatformAdapter:
 
     browser_submission = True
 
-    def __init__(self, settings: Any, challenges_root: str = "challenges", *, allow_submit: bool = False) -> None:
+    def __init__(
+        self,
+        settings: Any,
+        challenges_root: str = "challenges",
+        *,
+        allow_submit: bool = False,
+    ) -> None:
         self.settings = settings
         self.root = Path(challenges_root).resolve()
         self.base_url = (settings.platform_url or settings.ctfd_url).rstrip("/")
@@ -579,6 +605,8 @@ class BrowserAutoPlatformAdapter:
         self._directories: dict[str, Path] = {}
         self._solved: set[str] = set()
         self._pending_submissions: dict[str, PendingSubmission] = {}
+        self._interactive_turns: dict[str, InteractiveTurn] = {}
+        self._interactive_pending: dict[str, PendingInteractive] = {}
         self._submission_confirmations: list[SubmissionConfirmation] = []
         self._environments = LocalEnvironmentManager(self.root)
         self._browser_action_lock = asyncio.Lock()
@@ -2132,7 +2160,12 @@ class BrowserAutoPlatformAdapter:
         raise RuntimeError("No environment information is registered; use Playwright to start it and set_environment")
 
     async def get_solve_status(self) -> set[str]:
-        return set(self._solved)
+        solved = set(self._solved)
+        for bundle in self._bundles.values():
+            verdict = self.state.get_interactive_recovery(bundle.native_id, "verdict")
+            if verdict and verdict.get("accepted"):
+                solved.add(bundle.name)
+        return solved
 
     def get_confirmed_flag(self, challenge_id: str) -> str | None:
         bundle = next(
@@ -2188,11 +2221,13 @@ class BrowserAutoPlatformAdapter:
         recipe = self.recipes.load(self.base_url, route_id)
         if recipe is None:
             raise RuntimeError("Submission workflow unknown for this challenge; inspect and configure it first")
-        if recipe.kind != "flag":
-            raise RuntimeError(f"This challenge uses a {recipe.kind} workflow, not a flag workflow")
         issue = submission_recipe_issue(recipe, self.base_url)
         if issue:
             raise RuntimeError(f"{issue}; use the Coordinator to discover and save one")
+        if recipe.kind == "interactive":
+            return await self._submit_interactive_flag(challenge_id, route_id, recipe, flag)
+        if recipe.kind != "flag":
+            raise RuntimeError(f"This challenge uses a {recipe.kind} workflow, not a flag workflow")
         assert recipe is not None
         async with self._browser_action_lock:
             await self._execute_recipe(recipe, challenge_id=route_id, flag=flag, purpose="submit")
@@ -2215,6 +2250,395 @@ class BrowserAutoPlatformAdapter:
                 "SUBMISSION_PENDING — inspect this Playwright page evidence and call "
                 f"confirm_submission. success_markers={success!r}, failure_markers={failure!r}: "
                 f"{snapshot[:12000]}"
+            ),
+        )
+
+    async def interact_challenge(
+        self, challenge_id: str, message: str, *, role: str = ""
+    ) -> dict[str, Any]:
+        """Send one message to a configured challenge chat and wait for its complete reply.
+
+        This is deliberately separate from flag submission. The operation is bound to the
+        challenge-specific recipe and URL, serialized against every other browser action,
+        and never retries a send after an ambiguous transport outcome.
+        """
+        if not isinstance(message, str) or not message.strip():
+            return {"status": "invalid", "message": "message must be a non-empty string"}
+
+        bundle = next((item for item in self._bundles.values()
+                       if item.name == challenge_id or item.native_id == challenge_id), None)
+        route_id = bundle.native_id if bundle else challenge_id
+        if (challenge_id in self._pending_submissions
+                or self.state.get_interactive_recovery(route_id, "submission")):
+            return {
+                "status": "submission_pending",
+                "message": "A flag submission is awaiting confirmation; inspect its current page evidence before sending another chat message.",
+            }
+        recipe = self.recipes.load(self.base_url, route_id)
+        if recipe is None or recipe.challenge_id != route_id or recipe.kind != "interactive":
+            return {"status": "needs_setup", "message": "No challenge-scoped interactive recipe is configured; ask the coordinator to inspect this challenge page and save one."}
+        issue = submission_recipe_issue(recipe, self.base_url)
+        if issue:
+            return {"status": "needs_setup", "message": issue}
+        if recipe.interaction is None:
+            return {"status": "needs_setup", "message": "Interactive recipe has no observed chat selectors; ask the coordinator to configure interaction."}
+
+        config = recipe.interaction
+        target_url = config.page_url.replace("{challenge_id}", quote(route_id, safe=""))
+        async with self._browser_action_lock:
+            try:
+                if self.state.get_interactive_recovery(route_id, "submission"):
+                    return {"status": "submission_pending", "message": "A flag submission is awaiting confirmation."}
+                await self._select_interaction_page(target_url)
+                before = await self._read_interaction_state(config)
+                if not self._same_page(str(before.get("url", "")), target_url):
+                    return {"status": "wrong_page", "message": "The selected browser tab does not match this challenge's configured page URL."}
+                old_replies = [str(reply).strip() for reply in before.get("replies", []) if str(reply).strip()]
+                pending_turn = self._interactive_pending.get(route_id)
+                if pending_turn is None:
+                    saved_pending = self.state.get_interactive_pending(route_id)
+                    if saved_pending:
+                        pending_turn = PendingInteractive(
+                            page_url=saved_pending["page_url"],
+                            baseline_reply_count=saved_pending["baseline_reply_count"],
+                            baseline_last_reply="",
+                            requested_at=saved_pending["requested_at"],
+                            baseline_reply_sha256=saved_pending["baseline_reply_sha256"],
+                        )
+                        self._interactive_pending[route_id] = pending_turn
+                if pending_turn:
+                    if not self._same_page(pending_turn.page_url, target_url):
+                        return {"status": "unknown_pending", "challenge_id": route_id,
+                                "message": "The saved pending message belongs to a different page; inspect it before continuing."}
+                    has_new_reply = (
+                        len(old_replies) > pending_turn.baseline_reply_count
+                        or bool(old_replies and hashlib.sha256(old_replies[-1].encode("utf-8")).hexdigest()
+                                != (pending_turn.baseline_reply_sha256 or hashlib.sha256(
+                                    pending_turn.baseline_last_reply.encode("utf-8")).hexdigest()))
+                    )
+                    if has_new_reply and not before.get("busy"):
+                        await asyncio.sleep(config.poll_interval_seconds)
+                        latest = await self._read_interaction_state(config)
+                        replies = [str(reply).strip() for reply in latest.get("replies", []) if str(reply).strip()]
+                        if (self._same_page(str(latest.get("url", "")), target_url)
+                                and not latest.get("busy") and replies and replies[-1] == old_replies[-1]):
+                            turn = self._store_interactive_turn(route_id, replies[-1], str(latest.get("url") or target_url))
+                            self.state.clear_interactive_pending(route_id)
+                            self._interactive_pending.pop(route_id, None)
+                            return {
+                                "status": "recovered",
+                                "challenge_id": route_id,
+                                "turn_id": turn.turn_id,
+                                "page_url": turn.page_url,
+                                "reply": turn.reply,
+                                "message": "Recovered the previous completed reply; the new message was not sent.",
+                            }
+                    return {
+                        "status": "unknown_pending",
+                        "challenge_id": route_id,
+                        "message": "A previous message may still be processing. This call did not send another message; inspect the page and retry only after the prior reply is visible.",
+                        "page_url": pending_turn.page_url,
+                    }
+                if before.get("busy"):
+                    return {"status": "busy", "message": "The page already has a response in progress; inspect it before sending another message."}
+
+                await self._checked_recipe_browser_call("browser_snapshot", {})
+                await self._checked_recipe_browser_call("browser_fill_form", {
+                    "fields": [{"name": "Challenge message", "type": "textbox", "target": config.message_input, "value": message}],
+                })
+                await self._checked_recipe_browser_call("browser_snapshot", {})
+                # A disconnect after this click is an unknown outcome. Never repeat the send.
+                baseline_last = old_replies[-1] if old_replies else ""
+                pending = PendingInteractive(
+                    page_url=target_url,
+                    baseline_reply_count=len(old_replies),
+                    baseline_last_reply=baseline_last,
+                    requested_at=time.time(),
+                    baseline_reply_sha256=hashlib.sha256(baseline_last.encode("utf-8")).hexdigest(),
+                )
+                self.state.save_interactive_pending(route_id, pending.page_url, pending.baseline_reply_count,
+                                                    pending.baseline_reply_sha256, pending.requested_at)
+                self._interactive_pending[route_id] = pending
+                await self._checked_recipe_browser_call("browser_click", {"target": config.send_button})
+
+                deadline = time.monotonic() + config.timeout_seconds
+                previous_reply = ""
+                stable_polls = 0
+                latest: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(min(config.poll_interval_seconds, max(0.05, deadline - time.monotonic())))
+                    latest = await self._read_interaction_state(config)
+                    if not self._same_page(str(latest.get("url", "")), target_url):
+                        return {
+                            "status": "unknown",
+                            "challenge_id": route_id,
+                            "message": "The active page changed while waiting. The message may have been sent; inspect before retrying.",
+                        }
+                    replies = [str(reply).strip() for reply in latest.get("replies", []) if str(reply).strip()]
+                    has_new_reply = (
+                        len(replies) > len(old_replies)
+                        or bool(replies and old_replies and replies[-1] != old_replies[-1])
+                    )
+                    if not has_new_reply:
+                        continue
+                    reply = replies[-1]
+                    if reply == previous_reply:
+                        stable_polls += 1
+                    else:
+                        previous_reply = reply
+                        stable_polls = 0
+                    if not latest.get("busy") and stable_polls >= 1:
+                        turn = self._store_interactive_turn(
+                            route_id, reply, str(latest.get("url") or target_url)
+                        )
+                        self.state.clear_interactive_pending(route_id)
+                        self._interactive_pending.pop(route_id, None)
+                        return {
+                            "status": "complete",
+                            "challenge_id": route_id,
+                            "turn_id": turn.turn_id,
+                            "page_url": turn.page_url,
+                            "reply": turn.reply,
+                        }
+                return {
+                    "status": "unknown",
+                    "challenge_id": route_id,
+                    "message": "No stable assistant reply was observed before timeout. The message may have been sent; inspect the current page before retrying.",
+                    "page_url": str(latest.get("url") or target_url),
+                    "last_reply": str((latest.get("replies") or [""])[-1])[:4000],
+                }
+            except Exception as exc:
+                return {
+                    "status": "unknown",
+                    "challenge_id": route_id,
+                    "message": f"Interactive browser outcome is unknown: {exc}. Inspect the current page before retrying.",
+                }
+
+    def _store_interactive_turn(self, route_id: str, reply: str, page_url: str) -> InteractiveTurn:
+        turn = InteractiveTurn(
+            turn_id=uuid.uuid4().hex,
+            challenge_id=route_id,
+            reply=reply[:24_000],
+            page_url=page_url,
+            observed_at=time.time(),
+        )
+        self._interactive_turns[route_id] = turn
+        self.state.save_interactive_recovery(route_id, "turn", {
+            "turn_id": turn.turn_id, "page_url": turn.page_url, "observed_at": turn.observed_at,
+            "reply_sha256": hashlib.sha256(turn.reply.encode("utf-8")).hexdigest(),
+        })
+        return turn
+
+    async def _restore_interactive_turn(self, route_id: str, config) -> InteractiveTurn | None:
+        saved = self.state.get_interactive_recovery(route_id, "turn")
+        if not saved:
+            return None
+        await self._select_interaction_page(saved["page_url"])
+        state = await self._read_interaction_state(config)
+        replies = [str(reply).strip() for reply in state.get("replies", []) if str(reply).strip()]
+        reply = replies[-1][:24_000] if replies else ""
+        if (not self._same_page(str(state.get("url", "")), saved["page_url"])
+                or state.get("busy") or not reply
+                or hashlib.sha256(reply.encode("utf-8")).hexdigest() != saved["reply_sha256"]):
+            return None
+        turn = InteractiveTurn(saved["turn_id"], route_id, reply, saved["page_url"], saved["observed_at"])
+        self._interactive_turns[route_id] = turn
+        return turn
+
+    async def _select_interaction_page(self, target_url: str) -> None:
+        """Reuse the exact challenge tab, or open a new tab without replacing another task."""
+        result = await self._checked_recipe_browser_call("browser_tabs", {"action": "list"})
+        tabs = self._parse_browser_tabs(result)
+        matching = next((tab for tab in tabs if self._same_page(tab["url"], target_url)), None)
+        if matching:
+            if not matching["current"]:
+                await self._checked_recipe_browser_call("browser_tabs", {"action": "select", "index": matching["index"]})
+            return
+
+        created = await self.browser.call("browser_tabs", {"action": "new", "url": target_url})
+        if created.startswith(("ERROR\n", "Playwright MCP error:", "Browser tool is not available")):
+            # Older MCP servers may not implement tab creation; navigation remains same-origin checked.
+            await self._checked_recipe_browser_call("browser_navigate", {"url": target_url})
+            return
+        result = await self._checked_recipe_browser_call("browser_tabs", {"action": "list"})
+        tabs = self._parse_browser_tabs(result)
+        matching = next((tab for tab in tabs if self._same_page(tab["url"], target_url)), None)
+        if matching and not matching["current"]:
+            await self._checked_recipe_browser_call("browser_tabs", {"action": "select", "index": matching["index"]})
+        elif not matching:
+            await self._checked_recipe_browser_call("browser_navigate", {"url": target_url})
+
+    @staticmethod
+    def _parse_browser_tabs(result: str) -> list[dict[str, Any]]:
+        tabs = []
+        for line in result.splitlines():
+            match = re.search(r"^\s*-\s*(\d+):\s*(\(current\)\s*)?\[[^\]]*\]\((https?://[^)]+)\)", line)
+            if match:
+                tabs.append({"index": int(match.group(1)), "current": bool(match.group(2)), "url": match.group(3)})
+        return tabs
+
+    @staticmethod
+    def _same_page(left: str, right: str) -> bool:
+        a, b = urlparse(left), urlparse(right)
+        return (a.scheme.casefold(), a.netloc.casefold(), a.path.rstrip("/"), a.query, a.fragment) == (
+            b.scheme.casefold(), b.netloc.casefold(), b.path.rstrip("/"), b.query, b.fragment
+        )
+
+    @staticmethod
+    def _reply_contains_candidate(reply: str, candidate: str) -> bool:
+        if not candidate:
+            return False
+        if re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])",
+            reply,
+        ):
+            return True
+        # Only join explicitly quoted fragments separated by a concatenation operator.
+        for match in re.finditer(r'''(?:["'][^"'\r\n]{1,256}["']\s*\+\s*)+["'][^"'\r\n]{1,256}["']''', reply):
+            parts = re.findall(r'''["']([^"'\r\n]*)["']''', match.group())
+            if "".join(parts) == candidate:
+                return True
+        for token in re.findall(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{8,1024}={0,2}(?![A-Za-z0-9+/=])", reply):
+            try:
+                if base64.b64decode(token, validate=True).decode("utf-8") == candidate:
+                    return True
+            except (ValueError, UnicodeDecodeError, binascii.Error):
+                continue
+        return False
+
+    async def _read_interaction_state(self, config) -> dict[str, Any]:
+        selectors = json.dumps({
+            "reply": config.assistant_reply,
+            "busy": config.busy_indicator,
+        }, ensure_ascii=False)
+        function = (
+            "() => { const s = " + selectors + "; "
+            "const visible = e => { if (!e) return false; const r=e.getBoundingClientRect(); "
+            "const c=getComputedStyle(e); return r.width>0 && r.height>0 && c.display!=='none' && c.visibility!=='hidden'; }; "
+            "const replies=Array.from(document.querySelectorAll(s.reply)).map(e=>(e.innerText||e.textContent||'').trim()).filter(Boolean); "
+            "const busy=s.busy ? Array.from(document.querySelectorAll(s.busy)).some(visible) : false; "
+            "return JSON.stringify({url:location.href,replies,busy}); }"
+        )
+        output = await self._checked_recipe_browser_call("browser_evaluate", {"function": function})
+        payload = self._find_interaction_payload(output)
+        if payload is None or not isinstance(payload.get("replies"), list):
+            raise RuntimeError(f"Could not parse the configured assistant reply selector output: {output[:500]}")
+        return payload
+
+    async def _assert_turn_is_visible(self, route_id: str, config, turn: InteractiveTurn) -> None:
+        chat_url = config.page_url.replace("{challenge_id}", quote(route_id, safe=""))
+        await self._select_interaction_page(chat_url)
+        state = await self._read_interaction_state(config)
+        replies = [str(reply).strip() for reply in state.get("replies", []) if str(reply).strip()]
+        latest_reply = replies[-1] if replies else ""
+        same_reply = latest_reply == turn.reply or (
+            len(turn.reply) >= 24_000 and latest_reply.startswith(turn.reply)
+        )
+        if not self._same_page(str(state.get("url", "")), chat_url) or not same_reply:
+            raise RuntimeError("The latest visible assistant reply changed; this candidate is stale")
+
+    @staticmethod
+    def _find_interaction_payload(output: str) -> dict[str, Any] | None:
+        decoder = json.JSONDecoder()
+        for index, char in enumerate(output):
+            if char == "{":
+                try:
+                    value, _ = decoder.raw_decode(output[index:])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict) and "replies" in value and "url" in value:
+                    return value
+            elif char == '"':
+                try:
+                    value, _ = decoder.raw_decode(output[index:])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, str):
+                    try:
+                        nested = json.loads(value)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(nested, dict) and "replies" in nested and "url" in nested:
+                        return nested
+        try:
+            value = json.loads(output)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                return None
+        return value if isinstance(value, dict) and "replies" in value else None
+
+    async def _submit_interactive_flag(
+        self, challenge_id: str, route_id: str, recipe: PlatformRecipe, flag: str
+    ) -> SubmissionResult:
+        if not self.allow_submit:
+            return SubmissionResult(status="dry_run", display="DRY RUN — interactive flag not submitted")
+        config = recipe.interaction
+        if config is None or not config.flag_input or not config.flag_submit:
+            raise RuntimeError("Interactive recipe has no observed flag input and submit button")
+        normalized = flag.strip()
+        turn = self._interactive_turns.get(route_id)
+        if turn is None:
+            async with self._browser_action_lock:
+                turn = await self._restore_interactive_turn(route_id, config)
+        if turn is None or not self._reply_contains_candidate(turn.reply, normalized):
+            raise RuntimeError("Flag submission must match a value in the latest completed assistant reply for this challenge")
+        if challenge_id in self._pending_submissions or self.state.get_interactive_recovery(route_id, "submission"):
+            raise RuntimeError("A submission is already pending or has an unknown outcome; inspect it before retrying")
+        flag_page_url = (config.flag_page_url or turn.page_url).replace(
+            "{challenge_id}", quote(route_id, safe="")
+        )
+        async with self._browser_action_lock:
+            if self.state.get_interactive_recovery(route_id, "submission"):
+                raise RuntimeError("A submission is already pending or has an unknown outcome; inspect it before retrying")
+            current_turn = self._interactive_turns.get(route_id)
+            if current_turn is None or current_turn.turn_id != turn.turn_id:
+                raise RuntimeError("The challenge conversation changed; submit only a candidate from its latest reply")
+            await self._assert_turn_is_visible(route_id, config, turn)
+            await self._select_interaction_page(flag_page_url)
+            initial = await self._checked_recipe_browser_call("browser_snapshot", {})
+            current_state = await self._read_interaction_state(config)
+            if not self._same_page(str(current_state.get("url", "")), flag_page_url):
+                raise RuntimeError("The active browser tab no longer matches the configured flag form page")
+            await self._checked_recipe_browser_call("browser_snapshot", {})
+            await self._checked_recipe_browser_call("browser_fill_form", {
+                "fields": [{"name": "Flag", "type": "textbox", "target": config.flag_input, "value": normalized}],
+            })
+            await self._checked_recipe_browser_call("browser_snapshot", {})
+            self._pending_submissions[challenge_id] = PendingSubmission(
+                flag=normalized,
+                submitted_at=time.time(),
+                initial_evidence=initial,
+                turn_id=turn.turn_id,
+                page_url=flag_page_url,
+            )
+            self.state.save_interactive_recovery(route_id, "submission", {
+                "flag_sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+                "submitted_at": self._pending_submissions[challenge_id].submitted_at,
+                "initial_evidence": "\n".join(
+                    marker for marker in recipe.success_markers if marker.casefold() in initial.casefold()
+                ), "turn_id": turn.turn_id,
+                "page_url": flag_page_url,
+            })
+            await self._checked_recipe_browser_call("browser_click", {"target": config.flag_submit})
+            snapshot = await self._checked_recipe_browser_call("browser_snapshot", {})
+            if challenge := next((item for item in self._bundles.values()
+                                  if item.name == challenge_id or item.native_id == challenge_id), None):
+                await self._archive_submission_evidence(challenge, normalized, snapshot)
+        lowered = snapshot.casefold()
+        initial_lowered = initial.casefold()
+        success = [marker for marker in recipe.success_markers if marker.casefold() in lowered]
+        failure = [marker for marker in recipe.failure_markers if marker.casefold() in lowered]
+        fresh_success = [marker for marker in success if marker.casefold() not in initial_lowered]
+        return SubmissionResult(
+            status="pending",
+            message="Interactive flag submitted; inspect the changed platform response before confirming.",
+            display=(
+                "SUBMISSION_PENDING — inspect this page evidence and call confirm_submission. "
+                f"new_success_markers={fresh_success!r}, failure_markers={failure!r}: {snapshot[:12000]}"
             ),
         )
 
@@ -2275,19 +2699,22 @@ class BrowserAutoPlatformAdapter:
             "do not treat a queued evaluation as a solve.\n" + snapshot[:12000]
         ))
 
-    async def check_artifact_submission(self, challenge_id: str) -> SubmissionResult:
+    async def check_artifact_submission(self, challenge_id: str, submission_id: str = "") -> SubmissionResult:
         bundle = next((item for item in self._bundles.values()
                        if item.name == challenge_id or item.native_id == challenge_id), None)
         route_id = bundle.native_id if bundle else challenge_id
         recipe = self.recipes.load(self.base_url, route_id)
         record = self.state.get_artifact_submission(route_id)
-        if not record:
+        if submission_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", submission_id):
+            raise ValueError("Invalid submission ID")
+        if not record and not submission_id:
             return SubmissionResult(status="unknown", display="No recorded artifact submission.")
-        submission_id = record["submission_id"]
-        if not recipe or not recipe.tracking or not submission_id:
+        submission_id = submission_id or record["submission_id"]
+        if (not recipe or not recipe.tracking or not submission_id
+                or submission_recipe_issue(recipe, self.base_url)):
             return SubmissionResult(status="unknown", display=(
-                f"Submission state={record['status']}; outcome requires manual inspection; "
-                "no verified submission ID is available.\n" + record["evidence"][:12000]
+                f"Submission state={record['status'] if record else 'unrecorded'}; outcome requires manual inspection; "
+                "no verified submission ID or tracking workflow is available.\n" + (record["evidence"][:12000] if record else "")
             ))
         tracking = recipe.tracking
         url = tracking["url"].replace("{challenge_id}", quote(route_id, safe="")).replace("{submission_id}", submission_id)
@@ -2295,12 +2722,17 @@ class BrowserAutoPlatformAdapter:
         async with self._browser_action_lock:
             await self._checked_recipe_browser_call("browser_navigate", {"url": url})
             snapshot = await self._checked_recipe_browser_call("browser_snapshot", {"target": target})
-        text = snapshot.casefold()
-        success = any(marker.casefold() in text for marker in recipe.success_markers)
-        failure = any(marker.casefold() in text for marker in recipe.failure_markers)
-        status = "correct" if success and not failure else "incorrect" if failure and not success else "pending"
-        self.state.save_artifact_submission(route_id, submission_id, status, redact_sensitive_text(snapshot))
-        return SubmissionResult(status=status, display=f"ARTIFACT_{status.upper()} — submission_id={submission_id}\n{snapshot[:12000]}")
+            text = snapshot.casefold()
+            success = any(marker.casefold() in text for marker in recipe.success_markers)
+            failure = any(marker.casefold() in text for marker in recipe.failure_markers)
+            status = "correct" if success and not failure else "incorrect" if failure and not success else "pending"
+            current_record = self.state.get_artifact_submission(route_id)
+            if current_record and current_record["submission_id"] == submission_id:
+                self.state.save_artifact_submission(route_id, submission_id, status, redact_sensitive_text(snapshot))
+        return SubmissionResult(status=status, display=(
+            f"ARTIFACT_{status.upper()} — submission_id={submission_id}; "
+            "submission verdict only, challenge solved status must be checked separately.\n" + snapshot[:12000]
+        ))
 
     async def resolve_artifact_submission(self, challenge_id: str, outcome: str, evidence: str) -> str:
         """Release a pending submission only after inspecting a challenge-specific page."""
@@ -2373,6 +2805,15 @@ class BrowserAutoPlatformAdapter:
         pending = self._pending_submissions.get(challenge_id)
         normalized = flag.strip()
         reason = reason.strip()
+        bundle = next((item for item in self._bundles.values()
+                       if item.name == challenge_id or item.native_id == challenge_id), None)
+        route_id = bundle.native_id if bundle else challenge_id
+        if pending is None:
+            saved = self.state.get_interactive_recovery(route_id, "submission")
+            if saved and hashlib.sha256(normalized.encode("utf-8")).hexdigest() == saved["flag_sha256"]:
+                pending = PendingSubmission(normalized, saved["submitted_at"], saved["initial_evidence"],
+                                            saved["turn_id"], saved["page_url"])
+                self._pending_submissions[challenge_id] = pending
         if pending is None:
             raise RuntimeError(f"No pending submission for {challenge_id!r}")
         if normalized != pending.flag:
@@ -2380,17 +2821,38 @@ class BrowserAutoPlatformAdapter:
         if not reason:
             raise RuntimeError("Submission confirmation requires a non-empty reason")
 
-        bundle = next((item for item in self._bundles.values()
-                       if item.name == challenge_id or item.native_id == challenge_id), None)
         recipe = self.recipes.load(self.base_url, bundle.native_id if bundle else challenge_id)
         if not recipe:
             raise RuntimeError("No submit recipe is available for confirmation")
+        if recipe.kind == "interactive" and pending.turn_id:
+            if recipe.interaction is None:
+                raise RuntimeError("Interactive recipe is missing its challenge selectors")
+            latest_turn = self._interactive_turns.get(recipe.challenge_id)
+            if latest_turn is None:
+                async with self._browser_action_lock:
+                    latest_turn = await self._restore_interactive_turn(recipe.challenge_id, recipe.interaction)
+            if latest_turn is None or latest_turn.turn_id != pending.turn_id:
+                raise RuntimeError("Interactive reply changed after submission; inspect the current page before confirming this flag")
         async with self._browser_action_lock:
+            if recipe.kind == "interactive" and pending.turn_id:
+                latest_turn = self._interactive_turns.get(recipe.challenge_id)
+                if latest_turn is None or latest_turn.turn_id != pending.turn_id:
+                    raise RuntimeError("Interactive reply changed after submission; inspect the current page before confirming this flag")
+                assert recipe.interaction is not None
+                await self._assert_turn_is_visible(recipe.challenge_id, recipe.interaction, latest_turn)
+                await self._select_interaction_page(pending.page_url or latest_turn.page_url)
             snapshot = await self._checked_recipe_browser_call("browser_snapshot", {})
         lowered = snapshot.casefold()
         success = tuple(marker for marker in recipe.success_markers if marker.casefold() in lowered)
         failure = tuple(marker for marker in recipe.failure_markers if marker.casefold() in lowered)
         conflicting = failure if accepted else success
+        if recipe.kind == "interactive" and accepted:
+            initial = pending.initial_evidence.casefold()
+            fresh_success = [marker for marker in success if marker.casefold() not in initial]
+            if not fresh_success:
+                raise RuntimeError(
+                    "Interactive submission has no newly observed success marker; configure an observed success_markers value and inspect the page again"
+                )
         if conflicting and not any(marker.casefold() in reason.casefold() for marker in conflicting):
             raise RuntimeError(
                 "Agent override reason must explicitly mention the conflicting marker: "
@@ -2409,6 +2871,11 @@ class BrowserAutoPlatformAdapter:
                 confirmed_at=time.time(),
             )
         )
+        if recipe.kind == "interactive" and pending.turn_id:
+            self.state.finish_interactive_submission(route_id, {
+                "accepted": accepted, "flag_sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+                "confirmed_at": time.time(),
+            })
         del self._pending_submissions[challenge_id]
         if not accepted:
             return SubmissionResult(
@@ -2543,11 +3010,22 @@ class BrowserAutoPlatformAdapter:
         if (recipe is None or recipe.challenge_id != route_id
                 or submission_recipe_issue(recipe, self.base_url)):
             return None
+        if recipe.kind == "interactive" and (
+            recipe.interaction is None
+            or (self.allow_submit and not recipe.interaction.flag_input)
+        ):
+            return None
         fields = sorted({step.value[1:-1] for step in recipe.steps
                          if step.action == "type" and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", step.value)})
         uploads = sorted({step.value[1:-1] for step in recipe.steps
                           if step.action == "upload" and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", step.value)})
-        return {"kind": recipe.kind, "fields": fields, "uploads": uploads}
+        workflow = {"kind": recipe.kind, "fields": fields, "uploads": uploads}
+        if recipe.kind == "interactive":
+            workflow["chat_ready"] = recipe.interaction is not None
+            workflow["flag_submission_available"] = bool(
+                recipe.interaction and recipe.interaction.flag_input and recipe.interaction.flag_submit
+            )
+        return workflow
 
     def save_recipe(self, data: dict[str, Any]) -> Path:
         try:
@@ -2583,6 +3061,11 @@ class BrowserAutoPlatformAdapter:
                 raise RuntimeError("Recipe fill step must contain fields")
             if re.search(r"(?i)(cookie|password|authorization|bearer|token)", json.dumps(step.model_dump())):
                 raise RuntimeError("Recipe contains credential-like data")
+        if recipe.interaction and re.search(
+            r"(?i)(cookie|password|authorization|bearer|token)",
+            json.dumps(recipe.interaction.model_dump()),
+        ):
+            raise RuntimeError("Interactive recipe contains credential-like data")
         return self.recipes.save(recipe)
 
     async def close(self) -> None:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -15,10 +17,10 @@ from backend.cost_tracker import CostTracker
 from backend.knowledge import KnowledgeQuery, KnowledgeStore, _clean_text, record_from_result
 from backend.knowledge_service import KnowledgeService
 from backend.local_knowledge import normalized_keywords
-from backend.message_bus import ChallengeMessageBus
+from backend.message_bus import ChallengeMessageBus, Finding
 from backend.models import DEFAULT_MODELS, provider_from_spec
 from backend.platforms.base import PlatformAdapter
-from backend.prompts import ChallengeMeta, list_distfiles
+from backend.prompts import ChallengeMeta, interactive_route_reasons, list_distfiles
 from backend.solver_base import (
     BLOCKED,
     BUDGET_EXHAUSTED,
@@ -94,6 +96,10 @@ class ChallengeSwarm:
     coordination: CoordinatorRequestBroker | None = None
     analysis_gateway: object | None = None
     writeup_manager: WriteupManager | None = None
+    event_tracer: object | None = None
+    on_candidate: Callable[[str, str], None] | None = None
+    on_candidate_is_user_delivery: bool = False
+    on_candidate_rejected: Callable[[str, str], None] | None = None
 
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     solvers: dict[str, SolverProtocol] = field(default_factory=dict)
@@ -101,6 +107,7 @@ class ChallengeSwarm:
     auto_knowledge_queries: dict[str, set[str]] = field(default_factory=dict)
     winner: SolverResult | None = None
     confirmed_flag: str | None = None
+    _confirmed_at: float | None = None
     _flag_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _submit_count: dict[str, int] = field(default_factory=dict)  # per-model wrong submission count
     _submitted_flags: set[str] = field(default_factory=set)  # dedup exact flags
@@ -110,6 +117,13 @@ class ChallengeSwarm:
     knowledge_service: KnowledgeService = field(init=False, repr=False)
     knowledge_context: str = field(init=False, default="", repr=False)
     candidate_registry: CandidateRegistry = field(init=False, repr=False)
+    _announced_candidates: set[str] = field(default_factory=set, repr=False)
+    _rejected_candidates: dict[str, str] = field(default_factory=dict, repr=False)
+    _rejected_times: dict[str, float] = field(default_factory=dict, repr=False)
+    candidate_results: dict[str, SolverResult] = field(default_factory=dict, repr=False)
+    _verification_tasks: dict[str, asyncio.Task] = field(default_factory=dict, repr=False)
+    _review_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=16), repr=False)
+    _review_worker: asyncio.Task | None = field(default=None, repr=False)
     agent_states: dict[str, str] = field(default_factory=dict)
     agent_roles: dict[str, str] = field(default_factory=dict)
     agent_attempts: dict[str, int] = field(default_factory=dict)
@@ -128,16 +142,114 @@ class ChallengeSwarm:
         self.candidate_registry = CandidateRegistry(
             int(getattr(self.settings, "flag_verification_quorum", 2) or 2)
         )
+        self.message_bus.on_event = self._on_message_bus_event
         self.agent_roles = self._assign_roles()
+
+    def _on_message_bus_event(self, event: Finding) -> None:
+        if event.event_type not in {"hypothesis_review", "candidate_rejected"}:
+            return
+        if event.event_type == "hypothesis_review" and event.role == "verifier":
+            return
+        if self.cancel_event.is_set() or not self.solvers:
+            return
+        model_spec = event.model if event.model in self.solvers else next(iter(self.solvers))
+        try:
+            self._review_queue.put_nowait((model_spec, event.content))
+        except asyncio.QueueFull:
+            logger.warning("[%s] Hypothesis review queue is full", self.meta.name)
+            return
+        if self._review_worker is None or self._review_worker.done():
+            self._review_worker = asyncio.create_task(self._drain_reviews())
+
+    async def _drain_reviews(self) -> None:
+        while not self._review_queue.empty() and not self.cancel_event.is_set():
+            model_spec, context = self._review_queue.get_nowait()
+            try:
+                await self._review_hypothesis(model_spec, context)
+            finally:
+                self._review_queue.task_done()
+
+    async def _review_hypothesis(self, model_spec: str, context: str) -> None:
+        reviewer = None
+        reviewer_spec = f"{model_spec}#hypothesis-review"
+        self.agent_states[reviewer_spec] = "reviewing"
+        self.agent_roles[reviewer_spec] = "verifier"
+        try:
+            reviewer = self._create_solver(model_spec)
+            self._track_solver(reviewer, reviewer_spec)
+            reviewer.role = "verifier"
+            if getattr(reviewer, "deps", None) is not None:
+                reviewer.deps.role = "verifier"
+                reviewer.deps.report_candidate = self._make_candidate_fn(reviewer_spec)
+            if hasattr(reviewer, "report_candidate"):
+                reviewer.report_candidate = self._make_candidate_fn(reviewer_spec)
+            await reviewer.start()
+            reviewer.bump(
+                "Review this unverified finding. Identify the most consequential unsupported assumption, "
+                "a plausible counterexample, and the cheapest distinguishing test. Inspect the actual "
+                "script and local/remote differences where relevant. A rejected candidate does not "
+                f"refute the whole clue. Report concrete evidence and limitations.\n\n{context}"
+            )
+            timeout = float(getattr(self.settings, "hypothesis_review_timeout_seconds", 60))
+            async with asyncio.timeout(timeout):
+                result = await self._run_attempt(reviewer)
+            if result.flag and result.status in (CANDIDATE_FOUND, FLAG_FOUND, VERIFIED):
+                await self._announce_candidate(result.flag, reviewer_spec, evidence=result.evidence,
+                                               start_verification=False)
+            if result.findings_summary:
+                await self.message_bus.post_event(
+                    reviewer_spec, "review_finding", result.findings_summary[:1000],
+                    role="verifier", evidence=result.evidence,
+                )
+                await self._make_notify_fn(reviewer_spec)(f"Hypothesis review: {result.findings_summary[:1000]}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[%s/%s] Hypothesis review failed: %s", self.meta.name, model_spec, exc)
+        finally:
+            self.agent_states[reviewer_spec] = "finished"
+            if reviewer is not None:
+                try:
+                    await reviewer.stop()
+                except Exception:
+                    logger.warning("[%s] Could not stop hypothesis reviewer", self.meta.name, exc_info=True)
+
+    async def _monitor_hypotheses(self, solver: SolverProtocol) -> None:
+        interval = float(getattr(self.settings, "hypothesis_review_interval_seconds", 300))
+        tracker = getattr(solver, "hypothesis_tracker", None)
+        if tracker is None and getattr(solver, "deps", None) is not None:
+            tracker = getattr(solver.deps, "hypothesis_tracker", None)
+        if interval <= 0 or tracker is None or getattr(solver, "role", "") == "verifier":
+            return
+        while not self.cancel_event.is_set():
+            await asyncio.sleep(max(0.05, min(30.0, interval / 4)))
+            for review in tracker.overdue_reviews(interval):
+                summary = (
+                    f"Unverified hypothesis: {review['claim']} | Scope: {review['scope']} | "
+                    f"Observation: {review['observation']} | {review['review_message']}"
+                )
+                await self.message_bus.post_event(review["source"], "hypothesis_review", summary)
+                await self._make_notify_fn(review["source"])(summary)
 
     def _assign_roles(self) -> dict[str, str]:
         """Assign complementary initial roles deterministically."""
+        if len(self.model_specs) == 1:
+            return {self.model_specs[0]: "primary_analysis"}
         category = (self.meta.category or "").lower()
         if category in {"pwn", "reverse", "binary"} or category in {"web", "mobile", "blockchain"}:
-            roles = ["recon", "static_analysis", "dynamic_exploit", "alternative_path", "verifier"]
+            roles = ["recon", "primary_analysis", "static_analysis", "dynamic_exploit", "verifier"]
         else:
             roles = ["recon", "primary_analysis", "alternative_path", "verifier"]
-        return {spec: roles[index % len(roles)] for index, spec in enumerate(self.model_specs)}
+        assigned = {}
+        for index, spec in enumerate(self.model_specs):
+            role = roles[index % len(roles)]
+            if index >= len(roles) and role == "primary_analysis":
+                role = "alternative_path"
+            assigned[spec] = role
+        return assigned
+
+    def _is_interactive_challenge(self) -> bool:
+        return bool(interactive_route_reasons(self.meta))
 
     def _create_solver(self, model_spec: str):
         """Create the right solver type based on provider.
@@ -165,8 +277,11 @@ class ChallengeSwarm:
                 cancel_event=self.cancel_event,
                 no_submit=self.no_submit,
                 submit_fn=_submit_fn,
+                confirmation_fn=self.record_confirmed_flag,
+                rejection_fn=self.record_rejected_candidate,
                 message_bus=self.message_bus,
                 notify_coordinator=_notify,
+                report_candidate=self._make_candidate_fn(model_spec),
                 request_coordinator=_request,
                 check_coordinator_request=_check_request,
                 knowledge_context=self.knowledge_context,
@@ -186,8 +301,11 @@ class ChallengeSwarm:
                 cancel_event=self.cancel_event,
                 no_submit=self.no_submit,
                 submit_fn=_submit_fn,
+                confirmation_fn=self.record_confirmed_flag,
+                rejection_fn=self.record_rejected_candidate,
                 message_bus=self.message_bus,
                 notify_coordinator=_notify,
+                report_candidate=self._make_candidate_fn(model_spec),
                 request_coordinator=_request,
                 check_coordinator_request=_check_request,
                 knowledge_context=self.knowledge_context,
@@ -214,12 +332,143 @@ class ChallengeSwarm:
 
     def _make_notify_fn(self, model_spec: str):
         """Create a callback that pushes solver messages to the coordinator inbox."""
-        async def _notify(message: str) -> None:
-            if self.coordinator_inbox:
-                self.coordinator_inbox.put_nowait(
-                    f"[{self.meta.name}/{model_spec}] {message}"
-                )
+        async def _notify(message: str) -> bool:
+            if self.coordinator_inbox is not None:
+                try:
+                    self.coordinator_inbox.put_nowait(
+                        f"[{self.meta.name}/{model_spec}] {message}"
+                    )
+                except asyncio.QueueFull:
+                    logger.warning("[%s/%s] Coordinator inbox is full", self.meta.name, model_spec)
+                    return False
+                if self.coordination is not None:
+                    try:
+                        self.coordination.wake()
+                    except Exception:
+                        logger.exception("Could not wake coordinator")
+                return True
+            return False
         return _notify
+
+    def _make_candidate_fn(self, model_spec: str):
+        async def _report(flag: str, evidence: str = "") -> str:
+            if not normalize_flag(flag):
+                return "Empty candidate — nothing reported."
+            if normalize_flag(flag) in self._rejected_candidates:
+                return "This exact candidate was rejected by the platform; review its derivation."
+            announced = await self._announce_candidate(flag, model_spec, evidence=(evidence,) if evidence else ())
+            if announced:
+                return "Candidate reported as unverified."
+            if normalize_flag(flag) in self._announced_candidates:
+                return "Candidate already reported; evidence updated."
+            return "No live candidate delivery; return the candidate and evidence in your result."
+        return _report
+
+    async def _announce_candidate(
+        self, flag: str, model_spec: str, *, method: str = "", evidence: tuple[str, ...] = (),
+        start_verification: bool = True,
+    ) -> bool:
+        candidate = normalize_flag(flag)
+        if not candidate:
+            return False
+        record = self.candidate_registry.propose(candidate, model_spec, method=method, evidence=evidence)
+        assert record is not None
+        if record.platform_rejected_at is None:
+            record.platform_rejected_at = self._rejected_times.get(candidate)
+        if self.confirmed_flag == candidate and record.platform_confirmed_at is None:
+            record.platform_confirmed_at = self._confirmed_at
+        if candidate in self._rejected_candidates:
+            self.candidate_registry.verify(
+                candidate, "platform", accepted=False, evidence=(self._rejected_candidates[candidate],),
+            )
+            return False
+        if candidate in self._announced_candidates:
+            return False
+        self._announced_candidates.add(candidate)
+        callback_delivered = False
+        if self.on_candidate is not None:
+            try:
+                self.on_candidate(candidate, model_spec)
+                callback_delivered = True
+                record.candidate_callback_at = time.time()
+                if self.on_candidate_is_user_delivery:
+                    record.user_notified_at = record.candidate_callback_at
+            except Exception:
+                logger.exception("[%s/%s] Candidate notification failed", self.meta.name, model_spec)
+        label = "Flag (platform confirmed)" if self.confirmed_flag == candidate else "Flag candidate (unverified)"
+        message = f"{label}: {candidate}"
+        if evidence:
+            message += f" | Reported evidence: {evidence[0][:500]}"
+        coordinator_delivered = await self._make_notify_fn(model_spec)(message)
+        if coordinator_delivered:
+            record.coordinator_forwarded_at = time.time()
+        self._trace_candidate_timing(record, "candidate_reported")
+        if (start_verification and model_spec in self.solvers
+                and not self._is_interactive_challenge() and "#verifier" not in model_spec):
+            self._start_candidate_verification(candidate, model_spec, evidence)
+        await self.message_bus.post_event(
+            model_spec, "candidate", message,
+            role=self.agent_roles.get(model_spec, ""), evidence=evidence,
+        )
+        if not callback_delivered and not coordinator_delivered:
+            self._announced_candidates.discard(candidate)
+            return False
+        return True
+
+    def _trace_candidate_timing(self, record, stage: str) -> None:
+        solver = self.solvers.get(record.first_source)
+        tracer = self.event_tracer or getattr(solver, "tracer", None)
+        if tracer is not None:
+            try:
+                tracer.event(
+                    "candidate_timing", stage=stage, challenge=self.meta.name,
+                    candidate_id=hashlib.sha256(record.flag.encode("utf-8")).hexdigest()[:16],
+                    first_candidate_at=record.created_at,
+                    coordinator_forwarded_at=record.coordinator_forwarded_at,
+                    candidate_callback_at=record.candidate_callback_at,
+                    user_notified_at=record.user_notified_at,
+                    platform_confirmed_at=record.platform_confirmed_at,
+                    platform_rejected_at=record.platform_rejected_at,
+                )
+            except Exception:
+                logger.exception("Could not trace candidate timing for %s", self.meta.name)
+
+    def _start_candidate_verification(
+        self, flag: str, model_spec: str, evidence: tuple[str, ...]
+    ) -> asyncio.Task:
+        task = self._verification_tasks.get(flag)
+        if task is None:
+            task = asyncio.create_task(self._run_independent_verifier(model_spec, flag, evidence))
+            self._verification_tasks[flag] = task
+        return task
+
+    async def record_rejected_candidate(self, flag: str, evidence: str) -> None:
+        """Record an observed platform rejection of this exact candidate only."""
+        candidate = normalize_flag(flag)
+        if not candidate:
+            return
+        reason = str(evidence)[:1000]
+        already_reported = candidate in self._rejected_candidates
+        self._rejected_candidates[candidate] = reason
+        self._rejected_times.setdefault(candidate, time.time())
+        if candidate in self.candidate_registry.records:
+            record = self.candidate_registry.verify(candidate, "platform", accepted=False, evidence=(reason,))
+            if record is not None and record.platform_rejected_at is None:
+                record.platform_rejected_at = self._rejected_times[candidate]
+                self._trace_candidate_timing(record, "platform_rejected")
+        if already_reported:
+            return
+        summary = (
+            f"Exact candidate rejected: {candidate}. Review its derivation and competing explanations; "
+            "do not discard the whole clue based only on this rejection."
+        )
+        await self.message_bus.post_event("platform", "candidate_rejected", summary, evidence=(reason,))
+        await self._make_notify_fn("platform")(summary)
+        if self.on_candidate_rejected is not None:
+            try:
+                self.on_candidate_rejected(candidate, "platform")
+            except Exception:
+                logger.exception("[%s] Rejection notification failed", self.meta.name)
 
     def _make_request_fn(self, model_spec: str):
         if self.coordination is None:
@@ -267,7 +516,10 @@ class ChallengeSwarm:
         solver.deps.model_spec = model_spec
         solver.deps.no_submit = self.no_submit
         solver.deps.submit_fn = lambda flag: self.try_submit_flag(flag, model_spec)
+        solver.deps.confirmed_fn = self.record_confirmed_flag
+        solver.deps.rejected_fn = self.record_rejected_candidate
         solver.deps.notify_coordinator = self._make_notify_fn(model_spec)
+        solver.deps.report_candidate = self._make_candidate_fn(model_spec)
         solver.deps.request_coordinator = self._make_request_fn(model_spec)
         solver.deps.check_coordinator_request = self._make_check_request_fn(model_spec)
         solver.deps.analysis_gateway = self.analysis_gateway
@@ -295,7 +547,9 @@ class ChallengeSwarm:
 
             # Dedup exact flags across all models
             if normalized in self._submitted_flags:
-                return "INCORRECT — already tried this exact flag.", False
+                if normalized in self._rejected_candidates:
+                    return "INCORRECT — already tried this exact flag.", False
+                return "SUBMISSION_PENDING — inspect the previous outcome before retrying this exact flag.", False
 
             # Escalating cooldown after incorrect submissions
             wrong_count = self._submit_count.get(model_spec, 0)
@@ -314,7 +568,9 @@ class ChallengeSwarm:
                     )
 
             from backend.tools.core import do_submit_flag
-            display, is_confirmed = await do_submit_flag(self.platform, self.meta.name, flag)
+            display, is_confirmed = await do_submit_flag(
+                self.platform, self.meta.name, flag, self.record_rejected_candidate,
+            )
             # Configuration/transport failures never reached the platform. Do not
             # poison deduplication or impose an incorrect-submission cooldown.
             if display.startswith((
@@ -324,18 +580,44 @@ class ChallengeSwarm:
 
             self._submitted_flags.add(normalized)
             if is_confirmed:
-                self.confirmed_flag = normalized
-            elif not display.startswith("SUBMISSION_PENDING"):
+                self.record_confirmed_flag(normalized)
+            elif not display.startswith(("SUBMISSION_PENDING", "SUBMISSION_OUTCOME_UNKNOWN")):
                 self._submit_count[model_spec] = wrong_count + 1
                 self._last_submit_time[model_spec] = time.monotonic()
             return display, is_confirmed
 
+    def record_confirmed_flag(self, flag: str) -> None:
+        """Record the platform's accepted verdict from a later confirmation tool call."""
+        normalized = normalize_flag(flag)
+        if not normalized:
+            return
+        if self.confirmed_flag and self.confirmed_flag != normalized:
+            logger.warning("Platform confirmation disagreed with an already confirmed flag for %s", self.meta.name)
+            return
+        if self._confirmed_at is None:
+            self._confirmed_at = time.time()
+        self.confirmed_flag = normalized
+        self._rejected_candidates.pop(normalized, None)
+        if normalized in self.candidate_registry.records:
+            record = self.candidate_registry.verify(normalized, "platform", accepted=True, evidence=("Platform confirmed",))
+            if record is not None and record.platform_confirmed_at is None:
+                record.platform_confirmed_at = self._confirmed_at
+                self._trace_candidate_timing(record, "platform_confirmed")
+        self._submitted_flags.add(normalized)
+
     async def _run_solver(self, model_spec: str) -> SolverResult | None:
         solver = self._create_solver(model_spec)
         tracer = getattr(solver, "tracer", None)
+        if tracer:
+            reasons = interactive_route_reasons(self.meta)
+            has_coordinator = self.coordination is not None
+            tracer.event("solver_route", route="browser_chat" if reasons and has_coordinator else "standard",
+                         reasons=reasons, has_coordinator=has_coordinator)
         if tracer and self.knowledge_service.initial_context_audit:
             tracer.event("knowledge_initial_context", **self.knowledge_service.initial_context_audit)
         solver.role = self.agent_roles.get(model_spec, "primary_analysis")
+        if getattr(solver, "deps", None) is not None:
+            solver.deps.role = solver.role
         self.solvers[model_spec] = solver
         self.agent_states[model_spec] = "starting"
         self.agent_last_activity[model_spec] = time.time()
@@ -385,6 +667,15 @@ class ChallengeSwarm:
             self.agent_last_activity[model_spec] = time.time()
             if not result.model_spec:
                 result = replace(result, model_spec=solver.model_spec)
+
+            # Deliver a candidate before artifact capture, writeup or verification.
+            if result.status in (CANDIDATE_FOUND, FLAG_FOUND, VERIFIED) and result.flag and normalize_flag(result.flag):
+                if result.status == CANDIDATE_FOUND:
+                    self.candidate_results[normalize_flag(result.flag)] = result
+                await self._announce_candidate(
+                    result.flag, model_spec, method=result.findings_summary[:500], evidence=result.evidence,
+                    start_verification=result.status == CANDIDATE_FOUND,
+                )
 
             # The sandbox workspace is removed by solver.stop(). Preserve only
             # explicitly registered EXP files while its host bind is still live.
@@ -487,52 +778,32 @@ class ChallengeSwarm:
                 )
 
             if result.status in (CANDIDATE_FOUND,) and result.flag:
-                self.candidate_registry.propose(
-                    result.flag,
-                    model_spec,
-                    method=result.findings_summary[:500],
-                    evidence=result.evidence,
-                )
-                # A proposal from a distinct solver is an independent
-                # verification vote. Repeated attempts by one solver do not
-                # increase the quorum because sources are stored as a set.
-                self.candidate_registry.verify(
-                    result.flag,
-                    model_spec,
-                    accepted=True,
-                    evidence=result.evidence,
-                )
-                if not self.candidate_registry.verified(result.flag):
-                    await self._run_independent_verifier(
-                        model_spec,
-                        result.flag,
-                        result.evidence,
+                if self._is_interactive_challenge():
+                    # A fresh model session still sees the same per-instance browser state;
+                    # that is not independent evidence. Only a visible platform verdict can
+                    # promote an interactive candidate to FLAG_FOUND.
+                    self.candidate_registry.verify(
+                        result.flag, model_spec, accepted=None, evidence=result.evidence,
                     )
-                verified = self.candidate_registry.verified(result.flag)
-                if verified:
-                    result = replace(
-                        result,
-                        status=VERIFIED,
-                        verified_by=tuple(sorted(verified.accepted_sources)),
-                        findings_summary=(
-                            result.findings_summary
-                            + f" | Independently verified by {', '.join(sorted(verified.accepted_sources))}"
-                        )[:2000],
-                    )
+                    self.agent_states[model_spec] = "candidate_pending_platform_confirmation"
                 else:
-                    self.agent_states[model_spec] = "candidate_pending_verification"
-                    await self.message_bus.post_event(
+                    # A model's proposal and another model's agreement are
+                    # observations, not proof their evidence is independent.
+                    self.candidate_registry.verify(
+                        result.flag,
                         model_spec,
-                        "candidate",
-                        f"Candidate pending independent verification: {normalize_flag(result.flag)}",
-                        role=self.agent_roles.get(model_spec, ""),
-                        confidence=0.5,
+                        accepted=None,
                         evidence=result.evidence,
                     )
-                    await self._make_notify_fn(model_spec)(
-                        f"Candidate Flag from role {self.agent_roles.get(model_spec, 'agent')} "
-                        f"is pending independent verification: {normalize_flag(result.flag)}"
-                    )
+                    task = self._verification_tasks.get(normalize_flag(result.flag))
+                    if task is None:
+                        task = self._start_candidate_verification(
+                            normalize_flag(result.flag), model_spec, result.evidence
+                        )
+                    await task
+                    self.agent_states[model_spec] = "candidate_pending_verification"
+                if self.confirmed_flag == normalize_flag(result.flag):
+                    result = replace(result, status=FLAG_FOUND)
 
             if result.status in (FLAG_FOUND, VERIFIED):
                 self.cancel_event.set()
@@ -570,6 +841,7 @@ class ChallengeSwarm:
                     await solver.stop()
                     solver = self._create_pydantic_solver(fallback_spec, sandbox=existing_sandbox, owns_sandbox=True)
                     solver.role = self.agent_roles.get(model_spec, "primary_analysis")
+                    solver.deps.role = solver.role
                     self.solvers[model_spec] = solver
                     await solver.start()
                     attempt_count = 0
@@ -656,6 +928,7 @@ class ChallengeSwarm:
         """Interrupt an active solver turn when its swarm is cancelled."""
         attempt = asyncio.create_task(solver.run_until_done_or_gave_up())
         cancelled = asyncio.create_task(self.cancel_event.wait())
+        monitor = asyncio.create_task(self._monitor_hypotheses(solver))
         try:
             done, _ = await asyncio.wait({attempt, cancelled}, return_when=asyncio.FIRST_COMPLETED)
             if attempt in done:
@@ -666,10 +939,10 @@ class ChallengeSwarm:
                 return replace(outcome, status=CANCELLED)
             return SolverResult(None, CANCELLED, "Swarm cancelled", 0, 0, "")
         finally:
-            for task in (attempt, cancelled):
+            for task in (attempt, cancelled, monitor):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(attempt, cancelled, return_exceptions=True)
+            await asyncio.gather(attempt, cancelled, monitor, return_exceptions=True)
 
     async def _run_independent_verifier(
         self,
@@ -681,8 +954,8 @@ class ChallengeSwarm:
 
         The verifier is intentionally not inserted into ``self.solvers``: it
         is a short-lived independent task, not another long-running worker.
-        It receives no original message history and therefore cannot simply
-        repeat the proposing model's conclusion.
+        Its report remains an assertion until the evidence is independently
+        assessed; a fresh session alone does not establish independence.
         """
         verifier_spec = f"{model_spec}#verifier"
         verifier: SolverProtocol | None = None
@@ -693,6 +966,11 @@ class ChallengeSwarm:
             verifier = self._create_solver(model_spec)
             self._track_solver(verifier, verifier_spec)
             verifier.role = "verifier"
+            if getattr(verifier, "deps", None) is not None:
+                verifier.deps.role = "verifier"
+                verifier.deps.report_candidate = self._make_candidate_fn(verifier_spec)
+            if hasattr(verifier, "report_candidate"):
+                verifier.report_candidate = self._make_candidate_fn(verifier_spec)
             if hasattr(verifier, "request_coordinator"):
                 verifier.request_coordinator = self._make_request_fn(verifier_spec)
             if hasattr(verifier, "check_coordinator_request"):
@@ -712,15 +990,22 @@ class ChallengeSwarm:
             result = await self._run_attempt(verifier)
             self.agent_last_activity[verifier_spec] = time.time()
             accepted = None
+            evidence_items = result.evidence or (result.findings_summary[:1000],)
             if result.status in (CANDIDATE_FOUND, FLAG_FOUND, VERIFIED) and result.flag:
-                accepted = normalize_flag(result.flag) == normalize_flag(flag)
+                if normalize_flag(result.flag) == normalize_flag(flag):
+                    evidence_items = (*evidence_items, "Matching model report; independence not established.")
+                else:
+                    evidence_items = (*evidence_items, "A different candidate alone does not reject the original.")
+                    await self._announce_candidate(
+                        result.flag, verifier_spec, method=result.findings_summary[:500], evidence=result.evidence,
+                    )
             elif result.status == REJECTED_CANDIDATE:
                 accepted = False
             self.candidate_registry.verify(
                 flag,
                 verifier_spec,
                 accepted=accepted,
-                evidence=result.evidence or (result.findings_summary[:1000],),
+                evidence=evidence_items,
             )
         except asyncio.CancelledError:
             self.candidate_registry.verify(
@@ -777,9 +1062,31 @@ class ChallengeSwarm:
 
                 tasks = list(pending)
 
+            if self._review_worker is not None:
+                await self._review_worker
             self.cancel_event.set()
             if self.winner:
                 return self.winner
+            candidates = [record for record in self.candidate_registry.records.values()
+                          if record.flag not in self._rejected_candidates]
+            if candidates:
+                candidate = max(candidates, key=lambda item: item.updated_at)
+                source_result = self.candidate_results.get(candidate.flag)
+                if source_result:
+                    return replace(
+                        source_result,
+                        status=CANDIDATE_FOUND,
+                        flag=candidate.flag,
+                        findings_summary=(
+                            source_result.findings_summary
+                            + " | Candidate remains unconfirmed; model agreement does not establish independence"
+                        )[:2000],
+                    )
+                return SolverResult(
+                    candidate.flag, CANDIDATE_FOUND,
+                    "Candidate reported during solving; its evidence remains unconfirmed.",
+                    0, 0, "", evidence=tuple(candidate.evidence), model_spec=candidate.first_source,
+                )
             if not completed:
                 return None
             statuses = "; ".join(
@@ -809,6 +1116,16 @@ class ChallengeSwarm:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             return None
+        finally:
+            if self._review_worker is not None and not self._review_worker.done():
+                self._review_worker.cancel()
+                await asyncio.gather(self._review_worker, return_exceptions=True)
+            verification_tasks = list(self._verification_tasks.values())
+            for task in verification_tasks:
+                if not task.done():
+                    task.cancel()
+            if verification_tasks:
+                await asyncio.gather(*verification_tasks, return_exceptions=True)
 
     def kill(self) -> None:
         """Cancel all agents for this challenge."""

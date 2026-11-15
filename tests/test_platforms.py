@@ -39,6 +39,24 @@ def _staged_name(arguments):
     return re.search(r'const filename = "([^"]+)";', arguments["code"]).group(1)
 
 
+@pytest.mark.asyncio
+async def test_no_submit_allows_interactive_browser_operations():
+    adapter = BrowserAutoPlatformAdapter.__new__(BrowserAutoPlatformAdapter)
+    adapter.allow_submit = False
+    adapter._browser_action_lock = asyncio.Lock()
+    calls = []
+
+    async def call(name, args):
+        calls.append(name)
+        return "ok"
+
+    adapter.browser = SimpleNamespace(call=call)
+    for name in ("browser_click", "browser_type", "browser_evaluate", "browser_run_code_unsafe"):
+        assert await adapter.call_browser_tool(name, {}) == "ok"
+    assert await adapter.call_browser_tool("browser_snapshot", {}) == "ok"
+    assert calls == ["browser_click", "browser_type", "browser_evaluate", "browser_run_code_unsafe", "browser_snapshot"]
+
+
 def test_challenge_type_preference_normalization():
     assert normalize_challenge_types(["PWN", "reverse,web"]) == {"pwn", "reverse", "web"}
 
@@ -1121,6 +1139,50 @@ async def test_tracked_artifact_uses_receipt_id_and_prevents_pending_retry(tmp_p
     verdict[0] = "评测通过"
     assert (await adapter.check_artifact_submission("code")).status == "correct"
     assert adapter.state.get_artifact_submission("code")["status"] == "correct"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_check_external_receipt_does_not_overwrite_pending_or_mark_solved(tmp_path):
+    from backend.poller import CTFdPoller
+
+    adapter = BrowserAutoPlatformAdapter(_browser_settings(tmp_path), str(tmp_path / "challenges"), allow_submit=True)
+    adapter.register_challenge({"native_id": "code", "name": "code"})
+    poller = CTFdPoller(adapter)
+    await poller._seed()
+    calls = []
+
+    async def browser_call(name, args=None):
+        calls.append((name, args))
+        return "评测通过" if name == "browser_snapshot" else "ok"
+
+    adapter.browser.call = browser_call
+    adapter.save_recipe({
+        "platform_origin": "https://platform.test", "challenge_id": "code", "kind": "artifact",
+        "steps": [
+            {"action": "navigate", "value": "https://platform.test/challenges/{challenge_id}"},
+            {"action": "type", "target": "#code", "value": "{code}"},
+            {"action": "click", "target": "#submit"},
+        ],
+        "success_markers": ["通过"], "failure_markers": ["失败"],
+        "tracking": {"id_pattern": r"receipt ID: (\d+)", "url": "https://platform.test/results/{submission_id}",
+                     "target": "#result-{submission_id}"},
+    })
+    result = await adapter.check_artifact_submission("code", "456")
+    assert result.status == "correct"
+    assert adapter.state.get_artifact_submission("code") is None
+    assert "code" not in await adapter.get_solve_status()
+    await poller._poll_once()
+    assert poller.drain_events() == []
+    adapter.state.save_artifact_submission("code", "123", "pending", "waiting")
+    await adapter.check_artifact_submission("code", "456")
+    assert adapter.state.get_artifact_submission("code")["status"] == "pending"
+    with pytest.raises(ValueError, match="Invalid submission ID"):
+        await adapter.check_artifact_submission("code", "../other")
+    assert ("browser_navigate", {"url": "https://platform.test/results/456"}) in calls
+    adapter.discover_challenges([{"native_id": "code", "name": "code", "solved": True}])
+    await poller._poll_once()
+    assert [(event.kind, event.challenge_name) for event in poller.drain_events()] == [("challenge_solved", "code")]
     await adapter.close()
 
 

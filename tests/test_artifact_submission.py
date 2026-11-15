@@ -30,7 +30,7 @@ async def test_artifact_submission_reads_full_sandbox_file_and_respects_dry_run(
 
 
 @pytest.mark.asyncio
-async def test_upload_is_staged_for_browser_and_removed_after_submission():
+async def test_upload_is_staged_for_browser_and_removed_after_submission(tmp_path):
     from pathlib import Path
 
     staged = []
@@ -40,9 +40,12 @@ async def test_upload_is_staged_for_browser_and_removed_after_submission():
             return b"\x00\xffbinary"
 
     class Platform:
+        browser = SimpleNamespace(download_dir=tmp_path / "downloads")
+
         async def submit_artifact(self, name, fields, uploads):
             path = Path(uploads["archive"])
             staged.append(path)
+            assert path.is_relative_to(self.browser.download_dir)
             assert path.name == "run.zip"
             assert path.read_bytes() == b"\x00\xffbinary"
             return SimpleNamespace(display="pending")

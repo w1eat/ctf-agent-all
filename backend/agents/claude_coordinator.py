@@ -10,6 +10,7 @@ from typing import Any
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    CLIConnectionError,
     HookMatcher,
     ResultMessage,
     create_sdk_mcp_server,
@@ -19,6 +20,7 @@ from claude_agent_sdk import (
 from backend.agents.coordinator_core import (
     do_broadcast,
     do_bump_agent,
+    do_check_artifact_receipt,
     do_check_artifact_submission,
     do_check_swarm_status,
     do_claim_solver_request,
@@ -54,8 +56,21 @@ from backend.platforms.base import BrowserToolProvider
 from backend.platforms.recipes import SAVE_RECIPE_TOOL_SCHEMA
 from backend.sdk_usage import ClaudeUsage
 from backend.submission_setup import CoordinatorTurnError
+from backend.tracing import cancellation_origin
 
 logger = logging.getLogger(__name__)
+
+
+async def _query_coordinator(client: ClaudeSDKClient, message: str) -> None:
+    """Stop sending turns when a terminal signal races the SDK subprocess exit."""
+    if cancellation_origin().get("origin") == "observed_signal":
+        raise asyncio.CancelledError()
+    try:
+        await client.query(message)
+    except CLIConnectionError:
+        if cancellation_origin().get("origin") == "observed_signal":
+            raise asyncio.CancelledError() from None
+        raise
 
 
 def _coordinator_result_error(message: ResultMessage) -> CoordinatorTurnError | None:
@@ -110,9 +125,13 @@ CRITICAL RULES:
 - When a solver seems stuck, bump it with very specific technical guidance based on
   its trace. Tell it exactly what to try next — specific tools, techniques, approaches.
 - Treat candidate flags as unverified until the swarm reports an independent verifier.
-- Before spawning each challenge in submit mode, inspect its submission UI and save
-  a workflow scoped to its native challenge_id. For interactive tasks save kind=interactive
-  with steps=[] and coordinate the UI in short turns. Use observed selectors, never test-submit.
+- Before spawning each browser challenge, inspect its UI and save a workflow scoped to its
+  native challenge_id. For chat tasks save kind=interactive with steps=[] and an interaction
+  object containing the observed page_url, message_input, send_button, assistant_reply, and
+  optional busy_indicator CSS selectors. Set flag_page_url if the scoring form is on another
+  same-origin route. In --submit mode also record the visible flag_input,
+  flag_submit, and success/failure markers. Use stable selectors, never test-send or test-submit.
+  The solver can chat through the scoped tool even when project submission tools are disabled.
 - Respect the reported time, step, concurrency, and cost budgets.
 - Inspect each challenge's actual submission UI before delegating. A platform may have flag,
   code, report, upload and interactive challenges. Never reuse a flag recipe for another type.
@@ -123,7 +142,8 @@ CRITICAL RULES:
   submit_artifact immediately when ready. A pending submission is not an accepted verdict.
   Configure tracking only from an observed receipt ID and ID-specific result page/selector;
   use check_artifact_submission to follow pending evaluations. Do not retry unknown outcomes.
-  For unsupported uploads or interactive flows use browser tools and coordinate explicitly.
+  For unsupported uploads, configure the supported interactive recipe and let the solver use
+  interact_challenge; use coordinator requests for inspection/setup only, not every chat turn.
 
 Platform workflow:
 - The platform may be unknown. In auto mode, use the Playwright browser tools to inspect it.
@@ -264,6 +284,10 @@ def _build_coordinator_mcp(deps: CoordinatorDeps):
     async def check_artifact_submission(args: dict) -> dict:
         return _text(await do_check_artifact_submission(deps, args["challenge_name"]))
 
+    @tool("check_artifact_receipt", "Check a specific observed submission ID using its challenge's tracking workflow. This does not mark the challenge solved.", {"challenge_name": str, "submission_id": str})
+    async def check_artifact_receipt(args: dict) -> dict:
+        return _text(await do_check_artifact_receipt(deps, args["challenge_name"], args["submission_id"]))
+
     @tool("resolve_artifact_submission", "After inspecting the challenge's submission records, resolve an unknown result as incorrect or not_submitted using an exact visible evidence phrase. Never mark accepted here.", {"challenge_name": str, "outcome": str, "evidence": str})
     async def resolve_artifact_submission(args: dict) -> dict:
         return _text(await do_resolve_artifact_submission(deps, args["challenge_name"], args["outcome"], args["evidence"]))
@@ -306,7 +330,7 @@ def _build_coordinator_mcp(deps: CoordinatorDeps):
 
     coordinator_tools = [
         fetch_challenges, discover_challenges, get_solve_status, spawn_swarm, check_swarm_status,
-        submit_flag, check_artifact_submission, resolve_artifact_submission, confirm_submission, kill_swarm, bump_agent, broadcast, list_solver_requests, claim_solver_request, reply_to_solver_request, read_solver_trace,
+        submit_flag, check_artifact_submission, check_artifact_receipt, resolve_artifact_submission, confirm_submission, kill_swarm, bump_agent, broadcast, list_solver_requests, claim_solver_request, reply_to_solver_request, read_solver_trace,
         prepare_challenge, start_environment, register_challenge,
         set_environment, list_attachments, download_attachment, get_challenge_state,
         mark_challenge_needs_input, retry_challenge_preparation,
@@ -317,7 +341,7 @@ def _build_coordinator_mcp(deps: CoordinatorDeps):
     if bool(getattr(deps.settings, "coordinator_full_access", False)):
         @tool(
             "coordinator_shell",
-            "Run an unrestricted command in the host shell and return stdout, stderr, and exit code.",
+            "Run an unrestricted command in the host shell (PowerShell on Windows) and return stdout, stderr, and exit code.",
             {"command": str, "cwd": str, "timeout_seconds": float},
         )
         async def coordinator_shell(args: dict) -> dict:
@@ -388,7 +412,7 @@ async def run_claude_coordinator(
             "mcp__coordinator__fetch_challenges", "mcp__coordinator__get_solve_status",
             "mcp__coordinator__discover_challenges",
             "mcp__coordinator__spawn_swarm", "mcp__coordinator__check_swarm_status",
-            "mcp__coordinator__submit_flag", "mcp__coordinator__check_artifact_submission", "mcp__coordinator__confirm_submission", "mcp__coordinator__kill_swarm",
+            "mcp__coordinator__submit_flag", "mcp__coordinator__check_artifact_submission", "mcp__coordinator__check_artifact_receipt", "mcp__coordinator__confirm_submission", "mcp__coordinator__kill_swarm",
             "mcp__coordinator__resolve_artifact_submission",
             "mcp__coordinator__bump_agent", "mcp__coordinator__broadcast",
             "mcp__coordinator__list_solver_requests", "mcp__coordinator__claim_solver_request",
@@ -495,7 +519,7 @@ async def run_claude_coordinator(
                 else:
                     turn_call_id = None
                 async def consume() -> None:
-                    await client.query(msg)
+                    await _query_coordinator(client, msg)
                     msg_count = 0
                     async for message in client.receive_response():
                         msg_count += 1

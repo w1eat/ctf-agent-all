@@ -193,6 +193,53 @@ def test_retention_size_limit_keeps_newest_run(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_claude_query_handles_signal_racing_transport_exit(monkeypatch):
+    from claude_agent_sdk import CLIConnectionError
+
+    observed = False
+
+    class Client:
+        async def query(self, _message):
+            nonlocal observed
+            observed = True
+            raise CLIConnectionError("Cannot write to terminated process (exit code: 0)")
+
+    monkeypatch.setattr(claude_coordinator, "cancellation_origin", lambda: {
+        "origin": "observed_signal" if observed else "unknown_external_cancel"
+    })
+    with pytest.raises(asyncio.CancelledError):
+        await claude_coordinator._query_coordinator(Client(), "status")
+
+
+@pytest.mark.asyncio
+async def test_claude_query_preserves_unexpected_transport_failure(monkeypatch):
+    from claude_agent_sdk import CLIConnectionError
+
+    class Client:
+        async def query(self, _message):
+            raise CLIConnectionError("Cannot write to terminated process (exit code: 0)")
+
+    monkeypatch.setattr(claude_coordinator, "cancellation_origin", lambda: {
+        "origin": "unknown_external_cancel"
+    })
+    with pytest.raises(CLIConnectionError):
+        await claude_coordinator._query_coordinator(Client(), "status")
+
+
+@pytest.mark.asyncio
+async def test_claude_query_skips_delivery_after_signal(monkeypatch):
+    class Client:
+        async def query(self, _message):
+            pytest.fail("query should not run after a terminal signal")
+
+    monkeypatch.setattr(claude_coordinator, "cancellation_origin", lambda: {
+        "origin": "observed_signal"
+    })
+    with pytest.raises(asyncio.CancelledError):
+        await claude_coordinator._query_coordinator(Client(), "status")
+
+
+@pytest.mark.asyncio
 async def test_claude_sdk_turn_records_completion_and_cancellation(tmp_path, monkeypatch):
     tracer = CoordinatorTracer("run", str(tmp_path))
     settings = SimpleNamespace(coordinator_decision_timeout_seconds=0,

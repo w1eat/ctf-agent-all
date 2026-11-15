@@ -28,8 +28,14 @@ class CandidateRecord:
     accepted_sources: set[str] = field(default_factory=set)
     rejected_sources: set[str] = field(default_factory=set)
     inconclusive_sources: set[str] = field(default_factory=set)
+    evidence_by_source: dict[str, list[str]] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    coordinator_forwarded_at: float | None = None
+    candidate_callback_at: float | None = None
+    user_notified_at: float | None = None
+    platform_confirmed_at: float | None = None
+    platform_rejected_at: float | None = None
 
     @property
     def verification_count(self) -> int:
@@ -38,6 +44,19 @@ class CandidateRecord:
     @property
     def rejected(self) -> bool:
         return bool(self.rejected_sources) and not self.accepted_sources
+
+    @property
+    def disputed(self) -> bool:
+        return bool(self.rejected_sources and self.accepted_sources)
+
+    def add_evidence(self, source: str, evidence: list[str] | tuple[str, ...]) -> None:
+        entries = self.evidence_by_source.setdefault(source, [])
+        for item in evidence[:20]:
+            value = str(item)[:1000]
+            if value and value not in self.evidence:
+                self.evidence.append(value)
+            if value and value not in entries and len(entries) < 20:
+                entries.append(value)
 
 
 class CandidateRegistry:
@@ -71,12 +90,11 @@ class CandidateRegistry:
                 evidence=[str(item)[:1000] for item in evidence][:20],
             )
             self.records[normalized] = record
+        elif not record.method and method:
+            record.method = method[:500]
         record.sources.add(source)
         record.updated_at = time.time()
-        for item in evidence:
-            value = str(item)[:1000]
-            if value and value not in record.evidence:
-                record.evidence.append(value)
+        record.add_evidence(source, evidence)
         return record
 
     def verify(
@@ -102,15 +120,12 @@ class CandidateRegistry:
             record.rejected_sources.add(verifier)
         else:
             record.inconclusive_sources.add(verifier)
-        for item in evidence:
-            value = str(item)[:1000]
-            if value and value not in record.evidence:
-                record.evidence.append(value)
+        record.add_evidence(verifier, evidence)
         return record
 
     def verified(self, flag: str) -> CandidateRecord | None:
         record = self.records.get(normalize_flag(flag))
-        if record and record.verification_count >= self.quorum:
+        if record and record.verification_count >= self.quorum and not record.rejected_sources:
             return record
         return None
 
@@ -124,8 +139,16 @@ class CandidateRegistry:
                 "rejected_sources": sorted(record.rejected_sources),
                 "inconclusive_sources": sorted(record.inconclusive_sources),
                 "verification_count": record.verification_count,
-                "verified": record.verification_count >= self.quorum,
+                "verified": record.verification_count >= self.quorum and not record.rejected_sources,
+                "disputed": record.disputed,
+                "first_candidate_at": record.created_at,
+                "coordinator_forwarded_at": record.coordinator_forwarded_at,
+                "candidate_callback_at": record.candidate_callback_at,
+                "user_notified_at": record.user_notified_at,
+                "platform_confirmed_at": record.platform_confirmed_at,
+                "platform_rejected_at": record.platform_rejected_at,
                 "evidence": list(record.evidence),
+                "evidence_by_source": {source: list(items) for source, items in record.evidence_by_source.items()},
             }
             for record in self.records.values()
         ]

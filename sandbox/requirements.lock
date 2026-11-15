@@ -418,8 +418,10 @@ scapy==2.7.0
     # via -r sandbox/requirements.in
 scipy==1.15.3
     # via -r sandbox/requirements.in
-setuptools==84.0.0
-    # via torch
+setuptools==80.9.0
+    # via
+    #   -r sandbox/requirements.in
+    #   torch
 six==1.17.0
     # via
     #   -r sandbox/requirements.in

@@ -3,16 +3,40 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import os
+import shutil
 import time
 from pathlib import Path
 
 from backend.deps import CoordinatorDeps
 from backend.prompts import ChallengeMeta
 from backend.solver_base import CANDIDATE_FOUND, FLAG_FOUND, VERIFIED
+from backend.tools.core import exact_flag_confirmed
 
 logger = logging.getLogger(__name__)
+
+
+def _powershell_command(command: str) -> list[str]:
+    executable = shutil.which("pwsh") or shutil.which("powershell")
+    if not executable:
+        raise FileNotFoundError("PowerShell is unavailable; install pwsh or Windows PowerShell")
+    script = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        "$OutputEncoding = [Console]::OutputEncoding\n"
+        "$global:LASTEXITCODE = 0\n"
+        f"{command}\n"
+        "$__ctf_success = $?\n"
+        "if (-not $__ctf_success) {\n"
+        "  if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+        "  exit 1\n"
+        "}\n"
+        "exit 0\n"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 
 
 async def do_coordinator_shell(
@@ -44,12 +68,15 @@ async def do_coordinator_shell(
     exit_code: int | None = None
     timed_out = False
     try:
-        process = await asyncio.create_subprocess_shell(
-            command,
-            cwd=workdir,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        options = {
+            "cwd": workdir,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "nt":
+            process = await asyncio.create_subprocess_exec(*_powershell_command(command), **options)
+        else:
+            process = await asyncio.create_subprocess_shell(command, **options)
         communicate = process.communicate()
         if timeout:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(communicate, timeout=timeout)
@@ -215,7 +242,8 @@ async def do_spawn_swarm(deps: CoordinatorDeps, challenge_name: str) -> str:
             return (f"Submission workflow unknown for {challenge_name}. Inspect this challenge's "
                     "submission page, then save a challenge-specific workflow or mark it interactive "
                     "before spawning. Do not use another challenge's recipe.")
-        deps.challenge_metas[challenge_name].submission_workflow = workflow or {}
+        if workflow:
+            deps.challenge_metas[challenge_name].submission_workflow = workflow
 
     state_getter = getattr(deps.platform, "get_challenge_state", None)
     if state_getter:
@@ -265,6 +293,7 @@ async def do_spawn_swarm(deps: CoordinatorDeps, challenge_name: str) -> str:
         coordination=deps.coordination,
         analysis_gateway=deps.analysis_gateway,
         writeup_manager=deps.writeup_manager,
+        event_tracer=deps.tracer,
     )
     deps.swarms[challenge_name] = swarm
 
@@ -348,6 +377,18 @@ async def do_check_artifact_submission(deps: CoordinatorDeps, challenge_name: st
         return f"Artifact status check failed: {exc}"
 
 
+async def do_check_artifact_receipt(deps: CoordinatorDeps, challenge_name: str, submission_id: str) -> str:
+    if not submission_id.strip():
+        return "Artifact receipt check failed: submission ID is required."
+    check = getattr(deps.platform, "check_artifact_submission", None)
+    if not callable(check):
+        return "Artifact submission tracking is not supported by this platform."
+    try:
+        return (await check(challenge_name, submission_id=submission_id)).display
+    except Exception as exc:
+        return f"Artifact receipt check failed: {exc}"
+
+
 async def do_resolve_artifact_submission(deps: CoordinatorDeps, challenge_name: str, outcome: str, evidence: str) -> str:
     resolve = getattr(deps.platform, "resolve_artifact_submission", None)
     if not callable(resolve):
@@ -363,10 +404,14 @@ async def do_submit_flag(deps: CoordinatorDeps, challenge_name: str, flag: str) 
         return f'DRY RUN — would submit "{flag.strip()}" for {challenge_name}'
     try:
         result = await deps.platform.submit_flag(challenge_name, flag)
-        if result.status in {"correct", "already_solved"}:
+        if exact_flag_confirmed(deps.platform, challenge_name, flag, result.status):
             await _record_coordinator_confirmation(deps, challenge_name, flag, result.display)
         elif result.status == "incorrect":
-            _record_coordinator_rejection(deps, challenge_name, flag)
+            await _record_coordinator_rejection(deps, challenge_name, flag, result.display)
+        if result.status == "already_solved" and not exact_flag_confirmed(
+            deps.platform, challenge_name, flag, result.status
+        ):
+            return result.display + " | Solved state does not confirm this exact candidate."
         return result.display
     except Exception as e:
         return f"submit_flag error: {e}"
@@ -379,19 +424,31 @@ async def do_confirm_submission(
         return "DRY RUN — submission confirmation is disabled because --no-submit is set."
     try:
         result = await deps.platform.confirm_submission(challenge_name, flag, accepted, reason)
-        if accepted and result.status in {"correct", "already_solved"}:
+        if accepted and exact_flag_confirmed(deps.platform, challenge_name, flag, result.status):
             await _record_coordinator_confirmation(deps, challenge_name, flag, reason)
         elif result.status == "incorrect":
-            _record_coordinator_rejection(deps, challenge_name, flag)
+            await _record_coordinator_rejection(deps, challenge_name, flag, result.display)
+        if result.status == "already_solved" and not exact_flag_confirmed(
+            deps.platform, challenge_name, flag, result.status
+        ):
+            return result.display + " | Solved state does not confirm this exact candidate."
         return result.display
     except Exception as e:
         return f"confirm_submission error: {e}"
 
 
-def _record_coordinator_rejection(deps: CoordinatorDeps, challenge_name: str, flag: str) -> None:
+async def _record_coordinator_rejection(
+    deps: CoordinatorDeps, challenge_name: str, flag: str, evidence: str
+) -> None:
     record = deps.results.get(challenge_name, {})
     if record.get("submit") == "independently verified" and record.get("flag") == flag.strip():
         record["submit"] = "platform rejected"
+    swarm = deps.swarms.get(challenge_name)
+    if swarm is not None:
+        try:
+            await swarm.record_rejected_candidate(flag, evidence)
+        except Exception:
+            logger.exception("Could not forward platform rejection for %s", challenge_name)
 
 
 async def _record_coordinator_confirmation(
@@ -402,6 +459,12 @@ async def _record_coordinator_confirmation(
     if not normalized:
         return
     deps.results[challenge_name] = {"flag": normalized, "submit": "platform confirmed"}
+    swarm = deps.swarms.get(challenge_name)
+    if swarm is not None:
+        try:
+            swarm.record_confirmed_flag(normalized)
+        except Exception:
+            logger.exception("Could not forward platform confirmation for %s", challenge_name)
     if not deps.writeup_manager:
         return
     try:

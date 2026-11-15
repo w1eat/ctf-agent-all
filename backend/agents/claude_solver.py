@@ -25,6 +25,7 @@ from claude_agent_sdk import (
 )
 
 from backend.cost_tracker import CostTracker
+from backend.hypothesis_tracking import HypothesisTracker
 from backend.loop_detect import LoopDetector
 from backend.models import model_id_from_spec
 from backend.output_types import solver_output_json_schema
@@ -70,6 +71,7 @@ class ClaudeSolver:
         cancel_event: asyncio.Event | None = None,
         no_submit: bool = False,
         submit_fn=None,
+        confirmation_fn=None,
         message_bus=None,
         notify_coordinator=None,
         request_coordinator=None,
@@ -77,6 +79,7 @@ class ClaudeSolver:
         knowledge_service=None,
         analysis_gateway=None,
         check_coordinator_request=None,
+        report_candidate=None,
     ) -> None:
         self.model_spec = model_spec
         self.model_id = model_id_from_spec(model_spec)
@@ -88,8 +91,10 @@ class ClaudeSolver:
         self.cancel_event = cancel_event or asyncio.Event()
         self.no_submit = no_submit
         self.submit_fn = submit_fn
+        self.confirmation_fn = confirmation_fn
         self.message_bus = message_bus
         self.notify_coordinator = notify_coordinator
+        self.report_candidate = report_candidate
         self.request_coordinator = request_coordinator
         self.check_coordinator_request = check_coordinator_request
         self.knowledge_context = knowledge_context
@@ -106,6 +111,7 @@ class ClaudeSolver:
             memory_limit=getattr(settings, "container_memory_limit", "4g"),
         )
         self.loop_detector = LoopDetector()
+        self.hypothesis_tracker = HypothesisTracker()
         self.tracer = SolverTracer(
             meta.name, self.model_id, challenge_dir=challenge_dir,
             run_id=str(getattr(settings, "challenge_run_id", "") or ""),
@@ -175,6 +181,10 @@ class ClaudeSolver:
 
         # PreToolUse hook: rewrite Bash commands to run in the sandbox container.
         # Block Read/Write/Edit — model should use bash for file access.
+        pending_loop_calls = {}
+        coordination_tools = {"mcp__coordination__request_coordinator", "mcp__coordination__check_coordinator_request",
+                              "mcp__solver_checks__report_experiment", "mcp__solver_checks__report_candidate"}
+
         async def sandbox_redirect(input_data, tool_use_id, context):
             try:
                 return await _sandbox_redirect_inner(input_data, tool_use_id, context)
@@ -189,7 +199,7 @@ class ClaudeSolver:
             tool_name = input_data.get("tool_name", "")
             tool_input = input_data.get("tool_input", {})
 
-            # Step counting and loop detection for all tools
+            # Preserve the original input for post-execution loop detection.
             max_steps = int(getattr(self.settings, "solver_max_tool_steps_per_attempt", 0) or 0)
             if max_steps and self._step_count - self._attempt_step_start >= max_steps:
                 return {
@@ -201,22 +211,10 @@ class ClaudeSolver:
                 }
             self._step_count += 1
             self.tracer.tool_call(tool_name, tool_input, self._step_count, call_id=tool_use_id)
-            coordination_tools = {"mcp__coordination__request_coordinator", "mcp__coordination__check_coordinator_request"}
-            loop_status = None if tool_name in coordination_tools else self.loop_detector.check(tool_name, str(tool_input)[:200])
-            if loop_status == "break":
-                self.tracer.event("loop_break", tool=tool_name, step=self._step_count)
-                return {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": "Loop detected — try a different approach.",
-                    }
-                }
-            warn_msg = ""
-            if loop_status == "warn":
-                from backend.loop_detect import LOOP_WARNING_MESSAGE
-                warn_msg = LOOP_WARNING_MESSAGE
-
+            if tool_name not in coordination_tools and tool_use_id:
+                pending_loop_calls[tool_use_id] = (tool_name, tool_input)
+                if len(pending_loop_calls) > 256:
+                    pending_loop_calls.pop(next(iter(pending_loop_calls)))
             if tool_name == "Bash":
                 command = tool_input.get("command", "")
 
@@ -260,6 +258,8 @@ class ClaudeSolver:
                                 self._exp_run_command = ""
                             self._confirmed = True
                             self._flag = flag_val
+                            if self.confirmation_fn:
+                                self.confirmation_fn(flag_val)
                             self.tracer.event("flag_confirmed", flag=flag_val, step=self._step_count)
                     # Rewrite to an echo so Bash returns the submission result
                     return {
@@ -298,6 +298,8 @@ class ClaudeSolver:
                                 self._exp_run_command = ""
                             self._confirmed = True
                             self._flag = flag_val
+                            if self.confirmation_fn:
+                                self.confirmation_fn(flag_val)
                             self.tracer.event("flag_confirmed", flag=flag_val, step=self._step_count)
                     return {
                         "hookSpecificOutput": {
@@ -325,9 +327,9 @@ class ClaudeSolver:
 
                 # Rewrite command to run in the Docker container
                 escaped = shlex.quote(command)
-                rewritten = f"docker exec -i {self._container_id} bash -c {escaped}"
+                rewritten = f"docker exec -i {self._container_id} bash -o pipefail -c {escaped}"
 
-                result = {
+                return {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
                         "permissionDecision": "allow",
@@ -337,12 +339,8 @@ class ClaudeSolver:
                         },
                     }
                 }
-                if warn_msg:
-                    result["systemMessage"] = warn_msg
-                return result
-
-            if tool_name in ("WebFetch", "WebSearch") or tool_name.startswith(("mcp__analysis__", "mcp__knowledge__", "mcp__coordination__")):
-                return {"systemMessage": warn_msg} if warn_msg else {}
+            if tool_name in ("WebFetch", "WebSearch") or tool_name.startswith(("mcp__analysis__", "mcp__knowledge__", "mcp__coordination__", "mcp__solver_checks__")):
+                return {}
 
             # Everything else is denied — Glob/Grep/Read/Write/Edit/Agent/etc.
             # would run on the host filesystem, breaking sandbox isolation.
@@ -377,16 +375,21 @@ class ClaudeSolver:
             if not tool_name.endswith(("search_knowledge", "read_knowledge")):
                 self.tracer.tool_result(tool_name, response_str, self._step_count, call_id=tool_use_id)
 
+            context_parts = []
+            original = pending_loop_calls.pop(tool_use_id, None)
+            if original and self.loop_detector.observe(original[0], original[1], response_str) == "warn":
+                from backend.loop_detect import LOOP_WARNING_MESSAGE
+
+                self.tracer.event("loop_warning", tool=original[0], step=self._step_count)
+                context_parts.append(LOOP_WARNING_MESSAGE)
             if self._step_count % 5 == 0 and self.message_bus:
                 from backend.tools.core import do_check_findings
                 findings = await do_check_findings(self.message_bus, self.model_spec)
                 if findings and "No new findings" not in findings:
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PostToolUse",
-                            "additionalContext": findings,
-                        }
-                    }
+                    context_parts.append(findings)
+            if context_parts:
+                return {"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                               "additionalContext": "\n\n".join(context_parts)}}
             return {}
 
         from backend.models import effort_from_spec
@@ -394,18 +397,57 @@ class ClaudeSolver:
 
         mcp_servers = {}
         allowed_tools = ["Bash", "WebFetch", "WebSearch"]
-        if self.request_coordinator is not None:
+        from backend.tools.candidate import do_report_candidate
+        from backend.tools.checked import do_checked_bash
+        from backend.tools.claude_checks import make_claude_solver_checks_server
+        from backend.tools.hypothesis import do_report_experiment
+
+        async def _checked_fn(args: dict) -> str:
+            return await do_checked_bash(
+                self.sandbox, args.get("preflight_command", ""), args.get("command", ""),
+                args.get("timeout_seconds", 60), args.get("preflight_timeout_seconds", 15),
+            )
+
+        async def _experiment_fn(args: dict) -> str:
+            return await do_report_experiment(
+                self.hypothesis_tracker, self.message_bus, self.model_spec, self.role,
+                hypothesis_id=args.get("hypothesis_id", ""), claim=args.get("claim", ""),
+                test_id=args.get("test_id", ""), outcome=args.get("outcome", ""),
+                observation=args.get("observation", ""), scope=args.get("scope", ""),
+                notify_coordinator=self.notify_coordinator,
+            )
+
+        async def _candidate_fn(args: dict) -> str:
+            return await do_report_candidate(
+                self.report_candidate, self.notify_coordinator, args.get("flag", ""), args.get("evidence", ""),
+            )
+
+        mcp_servers["solver_checks"] = make_claude_solver_checks_server(_checked_fn, _experiment_fn, _candidate_fn)
+        allowed_tools.extend(["mcp__solver_checks__bash_checked", "mcp__solver_checks__report_experiment",
+                              "mcp__solver_checks__report_candidate"])
+        interaction_method = getattr(self.platform, "interact_challenge", None)
+        interaction_fn = None
+        if callable(interaction_method):
+            async def _interaction_fn(message: str):
+                return await interaction_method(self.meta.name, message, role=self.role)
+
+            interaction_fn = _interaction_fn
+
+        if self.request_coordinator is not None or interaction_fn is not None:
             from backend.coordination import make_claude_coordination_server
 
             mcp_servers["coordination"] = make_claude_coordination_server(
-                self.request_coordinator, self.check_coordinator_request
+                self.request_coordinator, self.check_coordinator_request, interaction_fn
             )
-            allowed_tools.append("mcp__coordination__request_coordinator")
-            allowed_tools.append("mcp__coordination__check_coordinator_request")
+            if self.request_coordinator is not None:
+                allowed_tools.append("mcp__coordination__request_coordinator")
+                allowed_tools.append("mcp__coordination__check_coordinator_request")
+            if interaction_fn is not None:
+                allowed_tools.append("mcp__coordination__interact_challenge")
         if self.analysis_gateway:
             from backend.solver_mcp import make_claude_analysis_server
             mcp_servers["analysis"] = make_claude_analysis_server(
-                self.analysis_gateway, self.meta.name
+                self.analysis_gateway, self.meta.name, self.sandbox.workspace_dir if self.sandbox else ""
             )
             allowed_tools.extend(
                 [

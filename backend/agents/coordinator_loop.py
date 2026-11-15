@@ -147,7 +147,11 @@ def build_deps(
     challenge_metas: dict[str, ChallengeMeta] | None = None,
 ) -> tuple[PlatformAdapter, CostTracker, CoordinatorDeps]:
     """Create the configured platform, cost tracker, and coordinator deps."""
-    platform = create_platform(settings, challenges_root, allow_submit=not no_submit)
+    platform = create_platform(
+        settings,
+        challenges_root,
+        allow_submit=not no_submit,
+    )
     cost_tracker = CostTracker()
     specs = model_specs or list(DEFAULT_MODELS)
     Path(challenges_root).mkdir(parents=True, exist_ok=True)

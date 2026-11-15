@@ -11,6 +11,7 @@ from typing import Any
 from backend.agents.coordinator_core import (
     do_broadcast,
     do_bump_agent,
+    do_check_artifact_receipt,
     do_check_artifact_submission,
     do_check_swarm_status,
     do_claim_solver_request,
@@ -96,9 +97,13 @@ CRITICAL RULES:
 - When a solver seems stuck, bump it with very specific technical guidance based on
   its trace. Tell it exactly what to try next — specific tools, techniques, approaches.
 - Treat candidate flags as unverified until the swarm reports an independent verifier.
-- Before spawning each challenge in submit mode, inspect its submission UI and save
-  a workflow scoped to its native challenge_id. For interactive tasks save kind=interactive
-  with steps=[] and coordinate the UI in short turns. Use observed selectors, never test-submit.
+- Before spawning each browser challenge, inspect its UI and save a workflow scoped to its
+  native challenge_id. For chat tasks save kind=interactive with steps=[] and an interaction
+  object containing the observed page_url, message_input, send_button, assistant_reply, and
+  optional busy_indicator CSS selectors. Set flag_page_url if the scoring form is on another
+  same-origin route. In --submit mode also record the visible flag_input,
+  flag_submit, and success/failure markers. Use stable selectors, never test-send or test-submit.
+  The solver can chat through the scoped tool even when project submission tools are disabled.
 - Respect the reported time, step, concurrency, and cost budgets.
 - Inspect each challenge's actual submission UI before delegating. A platform may have flag,
   code, report, upload and interactive challenges. Never reuse a flag recipe for another type.
@@ -109,7 +114,8 @@ CRITICAL RULES:
   submit_artifact immediately when ready. A pending submission is not an accepted verdict.
   Configure tracking only from an observed receipt ID and ID-specific result page/selector;
   use check_artifact_submission to follow pending evaluations. Do not retry unknown outcomes.
-  For unsupported uploads or interactive flows use browser tools and coordinate explicitly.
+  For unsupported uploads, configure the supported interactive recipe and let the solver use
+  interact_challenge; use coordinator requests for inspection/setup only, not every chat turn.
 
 When the platform is unknown, use the Playwright browser tools to discover it. Always snapshot
 before interacting with page elements. For every challenge, register a normalized record:
@@ -182,6 +188,11 @@ COORDINATOR_TOOLS = [
         "name": "check_artifact_submission",
         "description": "Check an artifact submission's ID-specific result.",
         "inputSchema": {"type": "object", "properties": {"challenge_name": {"type": "string"}}, "required": ["challenge_name"]},
+    },
+    {
+        "name": "check_artifact_receipt",
+        "description": "Check a specific observed submission ID using its challenge's tracking workflow; this does not mark the challenge solved.",
+        "inputSchema": {"type": "object", "properties": {"challenge_name": {"type": "string"}, "submission_id": {"type": "string"}}, "required": ["challenge_name", "submission_id"]},
     },
     {
         "name": "resolve_artifact_submission",
@@ -349,7 +360,7 @@ COORDINATOR_TOOLS = [
 
 COORDINATOR_SHELL_TOOL = {
     "name": "coordinator_shell",
-    "description": "Run an unrestricted host shell command and return stdout, stderr, and exit code.",
+    "description": "Run an unrestricted host shell command (PowerShell on Windows) and return stdout, stderr, and exit code.",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -625,6 +636,8 @@ class CodexCoordinator:
             return await do_submit_flag(deps, args["challenge_name"], args["flag"])
         elif name == "check_artifact_submission":
             return await do_check_artifact_submission(deps, args["challenge_name"])
+        elif name == "check_artifact_receipt":
+            return await do_check_artifact_receipt(deps, args["challenge_name"], args["submission_id"])
         elif name == "resolve_artifact_submission":
             return await do_resolve_artifact_submission(deps, args["challenge_name"], args["outcome"], args["evidence"])
         elif name == "confirm_submission":

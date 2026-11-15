@@ -11,7 +11,12 @@ from backend.platforms.ctfd_legacy import CTFdLegacyAdapter
 from backend.platforms.local import LocalPlatformAdapter
 
 
-def create_platform(settings: Any, challenges_root: str, *, allow_submit: bool = False) -> PlatformAdapter:
+def create_platform(
+    settings: Any,
+    challenges_root: str,
+    *,
+    allow_submit: bool = False,
+) -> PlatformAdapter:
     platform = str(getattr(settings, "platform", "auto")).lower()
     if allow_submit and platform != "auto":
         raise ValueError(
@@ -28,5 +33,9 @@ def create_platform(settings: Any, challenges_root: str, *, allow_submit: bool =
         )
         return CTFdLegacyAdapter(client, challenges_root, settings=settings)
     if platform == "auto":
-        return BrowserAutoPlatformAdapter(settings, challenges_root, allow_submit=allow_submit)
+        return BrowserAutoPlatformAdapter(
+            settings,
+            challenges_root,
+            allow_submit=allow_submit,
+        )
     raise ValueError(f"Unknown platform: {platform}. Use auto, ctfd, or local.")

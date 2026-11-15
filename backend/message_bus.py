@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -21,6 +23,7 @@ class Finding:
 
 
 MAX_FINDINGS = 200
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -31,6 +34,7 @@ class ChallengeMessageBus:
     cursors: dict[str, int] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_ids: itertools.count = field(default_factory=lambda: itertools.count(1), repr=False)
+    on_event: Callable[[Finding], None] | None = field(default=None, repr=False)
 
     async def post(
         self,
@@ -44,8 +48,7 @@ class ChallengeMessageBus:
     ) -> None:
         """Post a finding from a solver."""
         async with self._lock:
-            self.findings.append(
-                Finding(
+            finding = Finding(
                     model=model,
                     content=str(content)[:4000],
                     event_type=event_type,
@@ -54,11 +57,16 @@ class ChallengeMessageBus:
                     evidence=tuple(str(item)[:1000] for item in evidence[:20]),
                     event_id=next(self._event_ids),
                 )
-            )
+            self.findings.append(finding)
             if len(self.findings) > MAX_FINDINGS:
                 trim = len(self.findings) - MAX_FINDINGS
                 self.findings = self.findings[trim:]
                 self.cursors = {k: max(0, v - trim) for k, v in self.cursors.items()}
+        if self.on_event is not None:
+            try:
+                self.on_event(finding)
+            except Exception:
+                logger.exception("Could not dispatch message-bus event")
 
     async def check(self, model: str) -> list[Finding]:
         """Get unread findings from other models. Advances the cursor."""

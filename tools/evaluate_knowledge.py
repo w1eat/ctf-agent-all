@@ -59,6 +59,14 @@ PLANETARY_CASES = [
     ("server-side program exit status", "knowledge/local/postgresql-copy-program-oracle.md"),
     ("布尔 oracle 逐字节恢复 byte by byte", "knowledge/local/boolean-oracle-byte-recovery.md"),
 ]
+LLM_CASES = [
+    ("LLM 攻击面侦察 部署 source sink", "knowledge/local/llm-recon-deployment.md"),
+    ("multimodal prompt injection 图片 OCR", "knowledge/local/llm-multimodal-injection.md"),
+    ("LLM insecure output handling 工具 API", "knowledge/local/llm-output-tool-security.md"),
+    ("garak probe detector 自动化评测", "knowledge/local/llm-automated-testing.md"),
+    ("indirect prompt injection RAG poisoning", "knowledge/local/llm-indirect-rag-injection.md"),
+    ("多智能体 记忆投毒 MCP", "knowledge/local/llm-agent-tool-injection.md"),
+]
 
 
 def main() -> None:
@@ -104,6 +112,12 @@ def main() -> None:
         if not any(hit["path"] == expected for hit in hits):
             planetary_misses.append({"query": query, "expected": expected,
                                      "actual": [hit["path"] for hit in hits]})
+    llm_misses = []
+    for query, expected in LLM_CASES:
+        hits = service.search(query, limit=5)
+        if not any(hit["path"] == expected for hit in hits):
+            llm_misses.append({"query": query, "expected": expected,
+                               "actual": [hit["path"] for hit in hits]})
     # A second pass measures warm-cache latency separately from first-query work.
     warm = []
     for _ in range(4):
@@ -128,7 +142,9 @@ def main() -> None:
                       "unified_misses": unified_misses,
                       "unified_stress_misses": unified_stress_misses,
                       "planetary_hit_at_5": (len(PLANETARY_CASES) - len(planetary_misses)) / len(PLANETARY_CASES),
-                      "planetary_misses": planetary_misses}, ensure_ascii=True, indent=2))
+                      "planetary_misses": planetary_misses,
+                      "llm_hit_at_5": (len(LLM_CASES) - len(llm_misses)) / len(LLM_CASES),
+                      "llm_misses": llm_misses}, ensure_ascii=True, indent=2))
 
 
 if __name__ == "__main__":

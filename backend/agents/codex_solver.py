@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from backend.cost_tracker import CostTracker
+from backend.hypothesis_tracking import HypothesisTracker
 from backend.loop_detect import LoopDetector
 from backend.models import model_id_from_spec, supports_vision
 from backend.output_types import solver_output_json_schema
@@ -82,6 +83,43 @@ SANDBOX_TOOLS = [
                 "timeout_seconds": {"type": "integer", "default": 60},
             },
             "required": ["command"],
+        },
+    },
+    {
+        "name": "bash_checked",
+        "description": "Run a preflight self-test, then execute the command only if it exits 0. Both stages use the same sandbox but separate shells; passing only proves the tested properties.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preflight_command": {"type": "string"},
+                "command": {"type": "string"},
+                "timeout_seconds": {"type": "integer", "default": 60},
+                "preflight_timeout_seconds": {"type": "integer", "default": 15},
+            },
+            "required": ["preflight_command", "command"],
+        },
+    },
+    {
+        "name": "report_experiment",
+        "description": "Record a scoped, unverified hypothesis test. Explicit contradictions, rejected candidates and repeated no-new-evidence reports request counterexample review.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hypothesis_id": {"type": "string"}, "claim": {"type": "string"},
+                "test_id": {"type": "string"},
+                "outcome": {"type": "string", "enum": ["progress", "no_new_evidence", "candidate_rejected", "hypothesis_contradicted"]},
+                "observation": {"type": "string"}, "scope": {"type": "string"},
+            },
+            "required": ["hypothesis_id", "claim", "test_id", "outcome", "observation", "scope"],
+        },
+    },
+    {
+        "name": "report_candidate",
+        "description": "Immediately report an unverified candidate and its observed source without submitting it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"flag": {"type": "string"}, "evidence": {"type": "string", "default": ""}},
+            "required": ["flag"],
         },
     },
     {
@@ -174,6 +212,7 @@ class CodexSolver:
         cancel_event: asyncio.Event | None = None,
         no_submit: bool = False,
         submit_fn=None,
+        confirmation_fn=None,
         message_bus=None,
         notify_coordinator=None,
         request_coordinator=None,
@@ -181,6 +220,7 @@ class CodexSolver:
         knowledge_service=None,
         analysis_gateway=None,
         check_coordinator_request=None,
+        report_candidate=None,
     ) -> None:
         self.model_spec = model_spec
         self.model_id = model_id_from_spec(model_spec)
@@ -188,6 +228,7 @@ class CodexSolver:
         self.meta = meta
         self.message_bus = message_bus
         self.notify_coordinator = notify_coordinator
+        self.report_candidate = report_candidate
         self.request_coordinator = request_coordinator
         self.check_coordinator_request = check_coordinator_request
         self.knowledge_context = knowledge_context
@@ -203,6 +244,7 @@ class CodexSolver:
         self.cancel_event = cancel_event or asyncio.Event()
         self.no_submit = no_submit
         self.submit_fn = submit_fn
+        self.confirmation_fn = confirmation_fn
 
         self.sandbox: DockerSandbox | None = DockerSandbox(
             image=getattr(settings, "sandbox_image", "ctf-sandbox"),
@@ -211,6 +253,7 @@ class CodexSolver:
         )
         self.use_vision = supports_vision(model_spec)
         self.loop_detector = LoopDetector()
+        self.hypothesis_tracker = HypothesisTracker()
         self.tracer = SolverTracer(
             meta.name, self.model_id, challenge_dir=challenge_dir,
             run_id=str(getattr(settings, "challenge_run_id", "") or ""),
@@ -243,6 +286,16 @@ class CodexSolver:
         self._turn_done: asyncio.Event = asyncio.Event()
         from backend.solver_mcp import BROKER_TOOL_SPECS
         self._dynamic_tools = [*SANDBOX_TOOLS]
+        if callable(getattr(platform, "interact_challenge", None)):
+            self._dynamic_tools.append({
+                "name": "interact_challenge",
+                "description": "Send one message to the configured challenge chat through the persistent platform browser and wait for its final visible reply. An unknown outcome may already be sent; inspect before retrying.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"message": {"type": "string"}},
+                    "required": ["message"],
+                },
+            })
         if analysis_gateway:
             self._dynamic_tools.extend(BROKER_TOOL_SPECS)
         if knowledge_service:
@@ -506,17 +559,14 @@ class CodexSolver:
             return
         self.tracer.tool_call(tool_name, args, self._step_count)
 
-        coordination_tools = {"request_coordinator", "check_coordinator_request"}
-        loop_status = None if tool_name in coordination_tools else self.loop_detector.check(tool_name, args)
-        if loop_status == "break":
-            self.tracer.event("loop_break", tool=tool_name, step=self._step_count)
-            result = "Loop detected — try a completely different approach."
-        else:
-            with evidence_context(getattr(self.tracer, "evidence_recorder", None), tool_name, self._step_count):
-                result = await self._exec_tool(tool_name, args)
-            if loop_status == "warn" and isinstance(result, str):
-                from backend.loop_detect import LOOP_WARNING_MESSAGE
-                result = f"{result}\n\n{LOOP_WARNING_MESSAGE}"
+        coordination_tools = {"request_coordinator", "check_coordinator_request", "report_experiment", "report_candidate"}
+        with evidence_context(getattr(self.tracer, "evidence_recorder", None), tool_name, self._step_count):
+            result = await self._exec_tool(tool_name, args)
+        loop_status = None if tool_name in coordination_tools else self.loop_detector.observe(tool_name, args, result)
+        if loop_status == "warn" and isinstance(result, str):
+            from backend.loop_detect import LOOP_WARNING_MESSAGE
+            self.tracer.event("loop_warning", tool=tool_name, step=self._step_count)
+            result = f"{result}\n\n{LOOP_WARNING_MESSAGE}"
 
         # Build content items — handle image tuples from view_image
         if isinstance(result, tuple):
@@ -561,21 +611,47 @@ class CodexSolver:
             except (ValueError, OSError, RuntimeError, sqlite3.DatabaseError) as exc:
                 return f"Knowledge tool failed: {exc}"
         if name == "list_analysis_tools" and self.analysis_gateway:
-            result = await self.analysis_gateway.list_analysis_tools(self.meta.name)
+            workspace = getattr(getattr(self, "sandbox", None), "workspace_dir", "")
+            result = await self.analysis_gateway.list_analysis_tools(self.meta.name, workspace_dir=workspace) if workspace else await self.analysis_gateway.list_analysis_tools(self.meta.name)
             return json.dumps(result, ensure_ascii=False, default=str)
         elif name == "analysis_status" and self.analysis_gateway:
             return json.dumps(self.analysis_gateway.analysis_status(self.meta.name), ensure_ascii=False, default=str)
         elif name == "call_analysis_tool" and self.analysis_gateway:
+            workspace = getattr(getattr(self, "sandbox", None), "workspace_dir", "")
             result = await self.analysis_gateway.call_analysis_tool(
                 self.meta.name,
                 args.get("server", ""),
                 args.get("tool_name", ""),
                 args.get("arguments") or {},
                 args.get("file_id", ""),
+                **({"workspace_dir": workspace} if workspace else {}),
             )
             return json.dumps(result, ensure_ascii=False, default=str)
         elif name == "bash":
             return await do_bash(self.sandbox, args.get("command", ""), args.get("timeout_seconds", 60))
+        elif name == "bash_checked":
+            from backend.tools.checked import do_checked_bash
+
+            return await do_checked_bash(
+                self.sandbox, args.get("preflight_command", ""), args.get("command", ""),
+                args.get("timeout_seconds", 60), args.get("preflight_timeout_seconds", 15),
+            )
+        elif name == "report_experiment":
+            from backend.tools.hypothesis import do_report_experiment
+
+            return await do_report_experiment(
+                self.hypothesis_tracker, self.message_bus, self.model_spec, self.role,
+                hypothesis_id=args.get("hypothesis_id", ""), claim=args.get("claim", ""),
+                test_id=args.get("test_id", ""), outcome=args.get("outcome", ""),
+                observation=args.get("observation", ""), scope=args.get("scope", ""),
+                notify_coordinator=self.notify_coordinator,
+            )
+        elif name == "report_candidate":
+            from backend.tools.candidate import do_report_candidate
+
+            return await do_report_candidate(
+                self.report_candidate, self.notify_coordinator, args.get("flag", ""), args.get("evidence", ""),
+            )
         elif name == "read_file":
             return str(await do_read_file(self.sandbox, args.get("path", "")))
         elif name == "write_file":
@@ -604,7 +680,15 @@ class CodexSolver:
                     self._exp_run_command = ""
                 self._confirmed = True
                 self._flag = flag.strip()
+                if self.confirmation_fn:
+                    self.confirmation_fn(flag.strip())
             return display
+        elif name == "interact_challenge":
+            interact = getattr(self.platform, "interact_challenge", None)
+            if not callable(interact):
+                return json.dumps({"status": "unavailable", "message": "Browser interaction is unavailable."})
+            result = await interact(self.meta.name, str(args.get("message", "")), role=self.role)
+            return json.dumps(result, ensure_ascii=False)
         elif name == "confirm_submission":
             if self.no_submit:
                 return "DRY RUN — submission confirmation is disabled because --no-submit is set."
@@ -626,6 +710,8 @@ class CodexSolver:
                     self._exp_run_command = ""
                 self._confirmed = True
                 self._flag = flag.strip()
+                if self.confirmation_fn:
+                    self.confirmation_fn(flag.strip())
             return display
         elif name == "web_fetch":
             return await do_web_fetch(args.get("url", ""), args.get("method", "GET"), args.get("body", ""))
