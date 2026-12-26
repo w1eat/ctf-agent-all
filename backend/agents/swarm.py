@@ -355,7 +355,10 @@ class ChallengeSwarm:
                 analysis_gateway=self.analysis_gateway,
             )
 
-        return self._create_pydantic_solver(model_spec)
+        if provider == "bedrock":
+            return self._create_pydantic_solver(model_spec)
+
+        return self._create_unified_solver(model_spec)
 
     def _mark_activity(self, model_spec: str, operation: str) -> None:
         now = time.time()
@@ -699,6 +702,38 @@ class ChallengeSwarm:
             return self.coordination.check(self.meta.name, model_spec, request_id)
 
         return _check
+
+    def _create_unified_solver(self, model_spec: str, sandbox=None, owns_sandbox: bool | None = None):
+        """Create a UnifiedSolver powered by the shared CTCO UnifiedAgentRuntime."""
+        from backend.agents.unified_solver import UnifiedSolver
+
+        solver = UnifiedSolver(
+            model_spec=model_spec,
+            challenge_dir=self.challenge_dir,
+            meta=self.meta,
+            platform=self.platform,
+            cost_tracker=self.cost_tracker,
+            settings=self.settings,
+            cancel_event=self.cancel_event,
+            sandbox=sandbox,
+            owns_sandbox=owns_sandbox,
+            knowledge_context=self.knowledge_context,
+            knowledge_service=self.knowledge_service,
+            analysis_gateway=self.analysis_gateway,
+        )
+        solver.deps.message_bus = self.message_bus
+        solver.deps.model_spec = model_spec
+        solver.deps.no_submit = self.no_submit
+        solver.deps.submit_fn = lambda flag: self.try_submit_flag(flag, model_spec)
+        solver.deps.confirmed_fn = self.record_confirmed_flag
+        solver.deps.rejected_fn = self.record_rejected_candidate
+        solver.deps.notify_coordinator = self._make_notify_fn(model_spec)
+        solver.deps.report_candidate = self._make_candidate_fn(model_spec)
+        solver.deps.verify_candidate = self._make_verify_candidate_fn(model_spec, solver=solver)
+        solver.deps.request_coordinator = self._make_request_fn(model_spec)
+        solver.deps.check_coordinator_request = self._make_check_request_fn(model_spec)
+        solver.deps.analysis_gateway = self.analysis_gateway
+        return solver
 
     def _create_pydantic_solver(self, model_spec: str, sandbox=None, owns_sandbox: bool | None = None) -> Solver:
         """Create a Pydantic AI solver. Pass sandbox to reuse an existing container (quota fallback)."""

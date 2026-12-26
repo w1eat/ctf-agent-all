@@ -288,7 +288,8 @@ def write_verified_draft(meta, result, confirmation_source: str, *, run_id: str 
 
 def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_DIR,
                   source_dir: str | Path = LOCAL_KNOWLEDGE_DIR,
-                  index_root: str | Path = LOCAL_KNOWLEDGE_INDEX_DIR) -> dict:
+                  index_root: str | Path = LOCAL_KNOWLEDGE_INDEX_DIR,
+                  allow_operator_review: bool = False) -> dict:
     inbox = Path(inbox_dir).resolve()
     candidate = Path(draft)
     if candidate.is_absolute():
@@ -318,12 +319,41 @@ def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_
     if _SENSITIVE.search(content):
         raise ValueError("Draft contains a flag, URL, credential, or session value")
     if not content.startswith("---\n") or "\n---\n" not in content[4:]:
-        raise ValueError("Draft is missing review metadata")
-    metadata = yaml.safe_load(content.split("\n---\n", 1)[0].removeprefix("---\n"))
-    if not isinstance(metadata, dict) or metadata.get("verification_status") != "verified" or (
-        metadata.get("confirmation_source") not in {"platform_confirmed", "independent_quorum"}
-    ) or not metadata.get("source_challenge"):
-        raise ValueError("Draft lacks confirmed source and verification metadata")
+        if not allow_operator_review:
+            raise ValueError("Draft is missing review metadata")
+        fm_dict: dict = {
+            "source_challenge": "operator_curated",
+            "confirmation_source": "operator_reviewed",
+            "verification_status": "verified",
+        }
+        rewritten_content: str | None = (
+            "---\n" + yaml.safe_dump(fm_dict, allow_unicode=True, sort_keys=False).strip() + "\n---\n\n" + content
+        )
+    else:
+        fm_raw, body_rest = content.split("\n---\n", 1)
+        metadata = yaml.safe_load(fm_raw.removeprefix("---\n"))
+        strict_ok = (
+            isinstance(metadata, dict)
+            and metadata.get("verification_status") == "verified"
+            and metadata.get("confirmation_source") in {"platform_confirmed", "independent_quorum"}
+            and bool(metadata.get("source_challenge"))
+        )
+        rewritten_content = None
+        if not strict_ok:
+            if not allow_operator_review or not isinstance(metadata, dict):
+                raise ValueError("Draft lacks confirmed source and verification metadata")
+            updated_meta = dict(metadata)
+            updated_meta["verification_status"] = "verified"
+            if updated_meta.get("confirmation_source") not in {"platform_confirmed", "independent_quorum"}:
+                updated_meta["confirmation_source"] = "operator_reviewed"
+            if not updated_meta.get("source_challenge"):
+                updated_meta["source_challenge"] = "operator_curated"
+            rewritten_content = (
+                "---\n"
+                + yaml.safe_dump(updated_meta, allow_unicode=True, sort_keys=False).strip()
+                + "\n---\n"
+                + body_rest
+            )
     if _is_link(Path(source_dir)):
         raise ValueError("Local knowledge directory must not be a symlink or junction")
     source = Path(source_dir).resolve()
@@ -335,7 +365,10 @@ def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_
         if destination.exists() or _is_link(destination):
             raise ValueError(f"Curated document already exists: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, destination)
+        if rewritten_content is not None:
+            destination.write_text(rewritten_content, encoding="utf-8")
+        else:
+            shutil.copy2(path, destination)
         try:
             manifest = LocalKnowledge._index_locked(source, index_root)
         except BaseException:

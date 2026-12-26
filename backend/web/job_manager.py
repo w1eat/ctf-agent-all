@@ -1,0 +1,974 @@
+"""Managed background ctf-solve & sandbox build subprocesses with live SSE logs, stdin login confirm, and operator messaging."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import socket
+import sqlite3
+import sys
+import time
+import uuid
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from backend.config import Settings
+from backend.web.agent_registry import ensure_builtin_agents
+from backend.web.env_config import build_subprocess_env, load_solver_env_config
+from backend.web.runtime_settings import normalize_solver_model_spec
+from backend.web.store import WebUIStore
+
+
+def _allocate_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class LiveSolveJob:
+    """In-memory handle for a running or recently finished ctf-solve / sandbox-build subprocess."""
+
+    def __init__(
+        self,
+        meta: dict[str, Any],
+        max_lines: int = 3000,
+        on_flag: Callable[[LiveSolveJob, str], None] | None = None,
+    ) -> None:
+        self.meta = meta
+        self.run_id: str = str(meta["run_id"])
+        self._on_flag = on_flag
+        self.process: asyncio.subprocess.Process | None = None
+        self.task: asyncio.Task[None] | None = None
+        self.lines: deque[dict[str, Any]] = deque(maxlen=max_lines)
+        self.solver_events: deque[dict[str, Any]] = deque(maxlen=400)
+        self.subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
+        self.seq = 0
+        self.done = False
+        self.waiting_for_login = False
+        self.flags_detected: list[str] = []
+        self.fatal_error: str = ""
+
+    def _record_flag(self, flag_line: str) -> None:
+        cleaned = flag_line.strip()[:240]
+        if not cleaned or cleaned in self.flags_detected:
+            return
+        self.flags_detected.append(cleaned)
+        if self._on_flag is not None:
+            with contextlib.suppress(Exception):
+                self._on_flag(self, cleaned)
+
+    def emit(self, event: str, payload: dict[str, Any]) -> None:
+        self.seq += 1
+        rec = {
+            "seq": self.seq,
+            "ts": time.time(),
+            "event": event,
+            "data": payload,
+        }
+        if event == "solver_event":
+            self.solver_events.append(rec)
+            ev_kind = str(payload.get("event") or "")
+            raw_ev = payload.get("data")
+            ev_data: dict[str, Any] = raw_ev if isinstance(raw_ev, dict) else {}
+            if ev_kind in {"flag_confirmed", "solver_finish"} and ev_data.get("flag"):
+                tag = "FLAG CONFIRMED" if ev_kind == "flag_confirmed" or ev_data.get("confirmed") else "FLAG CANDIDATE"
+                self._record_flag(f"{tag}: {ev_data['flag']}")
+        elif event == "log":
+            self.lines.append(rec)
+            line = str(payload.get("line") or "")
+            if not self.fatal_error and (
+                " Fatal:" in line
+                or line.startswith("ImportError:")
+                or line.startswith("ModuleNotFoundError:")
+                or "ChallengeNotReadyError:" in line
+            ):
+                self.fatal_error = line.strip()[:240]
+            if any(
+                k in line
+                for k in (
+                    "FLAG FOUND",
+                    "FLAG LOCALLY VERIFIED",
+                    "FLAG INDEPENDENTLY VERIFIED",
+                    "Flag found by ",
+                )
+            ):
+                self._record_flag(line)
+            if (
+                "Complete platform login" in line
+                or "press Enter here" in line
+            ) and not self.waiting_for_login:
+                self.waiting_for_login = True
+                self.meta["waiting_for_login"] = True
+                # Emit an explicit UI notification event so frontend displays the one-click continue button
+                self.emit(
+                    "login_required",
+                    {
+                        "run_id": self.run_id,
+                        "message": "Playwright 浏览器已打开，请在浏览器中完成登录，然后点击「我已完成登录，继续求解」。",
+                    },
+                )
+        for q in list(self.subscribers):
+            q.put_nowait(rec)
+
+    def finish(self, status: str, exit_code: int | None) -> None:
+        self.done = True
+        self.waiting_for_login = False
+        self.meta["waiting_for_login"] = False
+        self.meta["status"] = status
+        self.meta["exit_code"] = exit_code
+        self.meta["ended_at"] = time.time()
+        self.meta["summary"] = {
+            **(self.meta.get("summary") or {}),
+            "flags_detected": list(self.flags_detected),
+            "log_lines": len(self.lines),
+            "fatal_error": self.fatal_error,
+        }
+        self.emit(
+            "job_finished",
+            {
+                "run_id": self.run_id,
+                "status": status,
+                "exit_code": exit_code,
+                "fatal_error": self.fatal_error,
+            },
+        )
+        for q in list(self.subscribers):
+            q.put_nowait(None)
+
+    async def subscribe(self, keepalive_sec: float = 15.0) -> AsyncIterator[dict[str, Any] | None]:
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        backlog = sorted(
+            [*list(self.lines), *list(self.solver_events)],
+            key=lambda x: int(x.get("seq") or 0),
+        )
+        last_seq = 0
+        if not self.done:
+            self.subscribers.add(q)
+        try:
+            yield {
+                "seq": 0,
+                "ts": time.time(),
+                "event": "job_snapshot",
+                "data": {
+                    **self.meta,
+                    "running": not self.done,
+                    "waiting_for_login": self.waiting_for_login,
+                    "flags_detected": list(self.flags_detected),
+                },
+            }
+            for item in backlog:
+                last_seq = item["seq"]
+                yield item
+            if self.done:
+                yield {
+                    "seq": self.seq,
+                    "ts": time.time(),
+                    "event": "job_finished",
+                    "data": {
+                        "run_id": self.run_id,
+                        "status": self.meta.get("status", "completed"),
+                        "exit_code": self.meta.get("exit_code"),
+                    },
+                }
+                return
+            while True:
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=keepalive_sec)
+                except TimeoutError:
+                    yield None
+                    continue
+                if item is None:
+                    break
+                if item["seq"] > last_seq:
+                    last_seq = item["seq"]
+                    yield item
+        finally:
+            self.subscribers.discard(q)
+
+
+class SolveJobManager:
+    """Launch, monitor, confirm login, message, and stop `ctf-solve` & sandbox-build jobs from the Web UI."""
+
+    def __init__(self, store: WebUIStore, repo_root: Path | None = None) -> None:
+        self.store = store
+        self.repo_root = (repo_root or Path.cwd()).resolve()
+        self._jobs: dict[str, LiveSolveJob] = {}
+        self._job_event_cb: Callable[[str, dict[str, Any]], None] | None = None
+        self._reconcile_stale_jobs()
+
+    def set_job_event_callback(self, cb: Callable[[str, dict[str, Any]], None] | None) -> None:
+        """Register a listener invoked on `flag_detected` and `finished` job lifecycle events."""
+        self._job_event_cb = cb
+
+    def _notify_job_event(self, kind: str, payload: dict[str, Any]) -> None:
+        if self._job_event_cb is not None:
+            with contextlib.suppress(Exception):
+                self._job_event_cb(kind, payload)
+
+    def _reconcile_stale_jobs(self) -> None:
+        """Mark any leftover status='running' jobs from previous server runs as interrupted."""
+        now = time.time()
+        for row in self.store.list_solve_jobs(limit=100):
+            if row.get("status") == "running" and row.get("run_id") not in self._jobs:
+                row["status"] = "interrupted"
+                row["ended_at"] = row.get("ended_at") or now
+                self.store.upsert_solve_job(row)
+
+    def _build_command(
+        self,
+        *,
+        run_id: str,
+        mode: str,
+        challenge: str,
+        challenges_dir: str,
+        platform: str,
+        platform_url: str,
+        ctfd_token: str,
+        browser_profile: str,
+        image: str,
+        models: list[str],
+        coordinator: str,
+        coordinator_model: str,
+        coordinator_full_access: bool | None,
+        writeup_model: str,
+        challenge_types: list[str],
+        solver_mcp_config: str,
+        max_challenges: int | None,
+        max_preparations: int | None,
+        allow_submit: bool,
+        login: bool,
+        resume_run: str,
+        msg_port: int,
+        verbose: bool,
+    ) -> list[str]:
+        cmd = [sys.executable, "-m", "backend.cli"]
+        if image.strip():
+            cmd.extend(["--image", image.strip()])
+        if writeup_model.strip():
+            cmd.extend(["--writeup-model", writeup_model.strip()])
+
+        if mode == "single":
+            ch_path = Path(challenge)
+            if not ch_path.is_absolute() and not str(challenge).replace("\\", "/").startswith(
+                f"{challenges_dir.rstrip('/')}/"
+            ):
+                ch_path = Path(challenges_dir) / challenge
+            cmd.extend(["--challenge", str(ch_path)])
+            cmd.extend(["--run-id", run_id])
+            cmd.append("--no-submit")
+        else:
+            cmd.extend(["--platform", platform or "local"])
+            cmd.extend(["--challenges-dir", challenges_dir or "challenges"])
+            if platform_url.strip():
+                if platform == "ctfd":
+                    cmd.extend(["--ctfd-url", platform_url.strip()])
+                else:
+                    cmd.extend(["--platform-url", platform_url.strip()])
+            if ctfd_token.strip():
+                cmd.extend(["--ctfd-token", ctfd_token.strip()])
+            if browser_profile.strip():
+                cmd.extend(["--browser-profile", browser_profile.strip()])
+            cmd.extend(["--coordinator", coordinator or "claude"])
+            if coordinator_model.strip():
+                cmd.extend(["--coordinator-model", coordinator_model.strip()])
+            if coordinator_full_access is True:
+                cmd.append("--coordinator-full-access")
+            elif coordinator_full_access is False:
+                cmd.append("--no-coordinator-full-access")
+            if max_challenges:
+                cmd.extend(["--max-challenges", str(max_challenges)])
+            if max_preparations:
+                cmd.extend(["--max-preparations", str(max_preparations)])
+            if msg_port > 0:
+                cmd.extend(["--msg-port", str(msg_port)])
+            if login:
+                cmd.append("--login")
+            cmd.append("--submit" if allow_submit else "--no-submit")
+            cmd.extend(["--resume-run", resume_run or run_id])
+
+        for m in models:
+            if m.strip():
+                cmd.extend(["--models", m.strip()])
+        for ct in challenge_types:
+            if ct.strip():
+                cmd.extend(["--challenge-type", ct.strip()])
+        if solver_mcp_config and Path(solver_mcp_config).is_file():
+            cmd.extend(["--solver-mcp-config", str(Path(solver_mcp_config).resolve())])
+        if verbose:
+            cmd.append("-v")
+        return cmd
+
+    def _spawn_process_job(
+        self,
+        *,
+        run_id: str,
+        meta: dict[str, Any],
+        cmd: list[str],
+        log_path: Path,
+        env: dict[str, str],
+    ) -> dict[str, Any]:
+        # Redact any --ctfd-token argument before persisting display command
+        safe_cmd: list[str] = []
+        skip_next = False
+        for tok in cmd:
+            if skip_next:
+                safe_cmd.append("••••")
+                skip_next = False
+                continue
+            safe_cmd.append(tok)
+            if tok == "--ctfd-token":
+                skip_next = True
+        meta["command"] = safe_cmd
+
+        def _on_live_flag(live_job: LiveSolveJob, flag_line: str) -> None:
+            self.store.sync_board_for_solver_run(
+                solver_run_id=live_job.run_id,
+                job_status="running",
+                flags_detected=live_job.flags_detected,
+            )
+            self._notify_job_event(
+                "flag_detected",
+                {
+                    "run_id": live_job.run_id,
+                    "thread_id": str(live_job.meta.get("thread_id") or ""),
+                    "challenge": str(live_job.meta.get("challenge") or ""),
+                    "status": "running",
+                    "flags_detected": list(live_job.flags_detected),
+                    "latest_flag": flag_line,
+                },
+            )
+
+        job = LiveSolveJob(meta, on_flag=_on_live_flag)
+        self._jobs[run_id] = job
+        self.store.upsert_solve_job(meta)
+
+        async def _runner() -> None:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(self.repo_root),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=env,
+                )
+                job.process = proc
+                job.meta["pid"] = proc.pid
+                self.store.upsert_solve_job(job.meta)
+                job.emit("log", {"line": f"[UI] 已启动进程 PID={proc.pid}: {' '.join(safe_cmd)}"})
+
+                ev_path = self.repo_root / ".runtime" / "solver_events" / f"{run_id}.jsonl"
+                stop_tail = asyncio.Event()
+
+                async def _tail_structured_events() -> None:
+                    offset = 0
+                    while not stop_tail.is_set():
+                        if ev_path.is_file():
+                            try:
+                                raw = ev_path.read_text(encoding="utf-8", errors="replace")
+                                if len(raw) > offset:
+                                    chunk = raw[offset:]
+                                    offset = len(raw)
+                                    for ln in chunk.splitlines():
+                                        if not ln.strip():
+                                            continue
+                                        try:
+                                            parsed = json.loads(ln)
+                                            if isinstance(parsed, dict):
+                                                job.emit("solver_event", parsed)
+                                        except json.JSONDecodeError:
+                                            pass
+                            except OSError:
+                                pass
+                        await asyncio.sleep(0.8)
+
+                tail_task = asyncio.create_task(_tail_structured_events())
+                try:
+                    with log_path.open("w", encoding="utf-8", errors="replace") as lf:
+                        lf.write(f"[UI] CMD: {' '.join(safe_cmd)}\n")
+                        lf.flush()
+                        assert proc.stdout is not None
+                        buf = ""
+                        while True:
+                            chunk = await proc.stdout.read(2048)
+                            if not chunk:
+                                break
+                            text = chunk.decode("utf-8", errors="replace")
+                            buf += text
+                            # Flush both complete lines AND prompt lines without trailing newline (like `--login` input())
+                            while "\n" in buf:
+                                line, buf = buf.split("\n", 1)
+                                clean = line.rstrip("\r")
+                                lf.write(clean + "\n")
+                                lf.flush()
+                                job.emit("log", {"line": clean})
+                            if buf and ("Complete platform login" in buf or "press Enter here" in buf):
+                                clean = buf.rstrip("\r")
+                                lf.write(clean + "\n")
+                                lf.flush()
+                                job.emit("log", {"line": clean})
+                                buf = ""
+                        if buf.strip():
+                            clean = buf.rstrip("\r")
+                            lf.write(clean + "\n")
+                            lf.flush()
+                            job.emit("log", {"line": clean})
+                finally:
+                    stop_tail.set()
+                    tail_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await tail_task
+
+                code = await proc.wait()
+                if job.meta.get("status") == "stopping":
+                    final_status = "stopped"
+                elif code != 0 or (job.fatal_error and not job.flags_detected):
+                    final_status = "failed"
+                else:
+                    final_status = "completed"
+                job.finish(final_status, code)
+                self.store.upsert_solve_job(job.meta)
+                affected = self.store.sync_board_for_solver_run(
+                    solver_run_id=run_id,
+                    job_status=final_status,
+                    flags_detected=job.flags_detected,
+                    error_hint=job.fatal_error,
+                )
+                self._notify_job_event(
+                    "finished",
+                    {
+                        "run_id": run_id,
+                        "thread_id": str(job.meta.get("thread_id") or ""),
+                        "affected_threads": affected,
+                        "challenge": str(job.meta.get("challenge") or ""),
+                        "status": final_status,
+                        "flags_detected": list(job.flags_detected),
+                        "fatal_error": job.fatal_error,
+                    },
+                )
+            except Exception as exc:
+                job.fatal_error = str(exc)[:240]
+                job.emit("log", {"line": f"[UI ERROR] 启动或监控进程失败: {exc}"})
+                job.finish("failed", -1)
+                self.store.upsert_solve_job(job.meta)
+                affected = self.store.sync_board_for_solver_run(
+                    solver_run_id=run_id,
+                    job_status="failed",
+                    error_hint=str(exc)[:160],
+                )
+                self._notify_job_event(
+                    "finished",
+                    {
+                        "run_id": run_id,
+                        "thread_id": str(job.meta.get("thread_id") or ""),
+                        "affected_threads": affected,
+                        "challenge": str(job.meta.get("challenge") or ""),
+                        "status": "failed",
+                        "flags_detected": list(job.flags_detected),
+                        "fatal_error": job.fatal_error,
+                    },
+                )
+
+        job.task = asyncio.create_task(_runner(), name=f"ctf_job_{run_id}")
+        return {**meta, "running": True, "waiting_for_login": False}
+
+    async def start_job(
+        self,
+        *,
+        mode: str = "single",
+        thread_id: str = "",
+        challenge: str = "",
+        challenges_dir: str = "challenges",
+        platform: str = "local",
+        platform_url: str = "",
+        ctfd_token: str = "",
+        browser_profile: str = "",
+        image: str = "",
+        models: list[str] | None = None,
+        coordinator: str = "claude",
+        coordinator_model: str = "",
+        coordinator_full_access: bool | None = None,
+        writeup_model: str = "",
+        challenge_types: list[str] | None = None,
+        solver_mcp_config: str = "",
+        max_challenges: int | None = None,
+        max_preparations: int | None = None,
+        allow_submit: bool = False,
+        login: bool = False,
+        resume_run: str = "",
+        verbose: bool = False,
+    ) -> dict[str, Any]:
+        if mode == "single":
+            if not challenge.strip():
+                raise ValueError("单题求解模式必须指定 challenge 目录名或路径")
+            ch_candidate = Path(challenge)
+            if not ch_candidate.is_absolute():
+                rel = (
+                    Path(challenges_dir) / challenge
+                    if not (self.repo_root / challenge).is_dir()
+                    else Path(challenge)
+                )
+                ch_candidate = (self.repo_root / rel).resolve()
+            if not ch_candidate.is_relative_to(self.repo_root):
+                raise ValueError("题目路径必须位于当前工作区内")
+            if not (ch_candidate / "metadata.yml").is_file():
+                raise ValueError(f"未在 {ch_candidate} 找到 metadata.yml")
+            challenge = str(ch_candidate.relative_to(self.repo_root)).replace("\\", "/")
+
+        env_cfg = load_solver_env_config(self.store)
+        try:
+            base_settings = Settings()
+        except Exception:
+            base_settings = None
+        # Normalize solver model specs so bare or openai/deepseek* specs never crash when BASE_URL is unset
+        effective_settings = base_settings
+        if effective_settings is not None:
+            if env_cfg.base_url:
+                effective_settings.base_url = env_cfg.base_url
+            if env_cfg.deepseek_api_key:
+                effective_settings.deepseek_api_key = env_cfg.deepseek_api_key
+        normalized_models = [
+            normalize_solver_model_spec(m, effective_settings)
+            for m in (models or [])
+            if m.strip()
+        ]
+        # Resolve custom coordinator agents to their underlying backend engine + model override
+        resolved_coord = coordinator or "ctco"
+        resolved_coord_model = coordinator_model or env_cfg.coordinator_model
+        if resolved_coord not in {"ctco", "claude", "codex"}:
+            ensure_builtin_agents(self.store)
+            custom = self.store.get_agent(resolved_coord)
+            if custom:
+                resolved_coord = str(custom.get("engine") or "ctco")
+                if not resolved_coord_model and custom.get("model_override"):
+                    resolved_coord_model = str(custom["model_override"])
+            else:
+                resolved_coord = "ctco"
+
+        run_id = resume_run.strip() if resume_run.strip() else uuid.uuid4().hex[:16]
+        msg_port = _allocate_loopback_port() if mode != "single" else 0
+        cmd = self._build_command(
+            run_id=run_id,
+            mode=mode,
+            challenge=challenge,
+            challenges_dir=challenges_dir,
+            platform=platform,
+            platform_url=platform_url,
+            ctfd_token=ctfd_token,
+            browser_profile=browser_profile,
+            image=image or env_cfg.sandbox_image,
+            models=normalized_models,
+            coordinator=resolved_coord,
+            coordinator_model=resolved_coord_model,
+            coordinator_full_access=coordinator_full_access,
+            writeup_model=writeup_model or env_cfg.writeup_model_spec,
+            challenge_types=challenge_types or [],
+            solver_mcp_config=solver_mcp_config,
+            max_challenges=max_challenges,
+            max_preparations=max_preparations,
+            allow_submit=allow_submit,
+            login=login,
+            resume_run=resume_run,
+            msg_port=msg_port,
+            verbose=verbose,
+        )
+        log_dir = self.repo_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"ui-job-{run_id}.log"
+
+        meta: dict[str, Any] = {
+            "run_id": run_id,
+            "thread_id": thread_id,
+            "mode": mode,
+            "challenge": challenge,
+            "platform": platform if mode != "single" else "local",
+            "models": list(normalized_models),
+            "command": [],
+            "msg_port": msg_port,
+            "status": "running",
+            "waiting_for_login": False,
+            "pid": None,
+            "exit_code": None,
+            "log_path": str(log_path.relative_to(self.repo_root)).replace("\\", "/"),
+            "summary": {
+                "allow_submit": allow_submit,
+                "login": login,
+                "coordinator": coordinator if mode != "single" else "",
+            },
+            "started_at": time.time(),
+            "ended_at": None,
+        }
+        env = build_subprocess_env(self.store)
+        return self._spawn_process_job(
+            run_id=run_id, meta=meta, cmd=cmd, log_path=log_path, env=env
+        )
+
+    async def start_sandbox_build(
+        self,
+        *,
+        image: str = "",
+        skip_build: bool = False,
+        min_free_gib: int = 30,
+    ) -> dict[str, Any]:
+        """Run tools/build_sandbox.py as a live-streamed UI job."""
+        env_cfg = load_solver_env_config(self.store)
+        img = (image or env_cfg.sandbox_image or "ctf-sandbox").strip()
+        run_id = f"sandbox_{uuid.uuid4().hex[:8]}"
+        cmd = [
+            sys.executable,
+            "tools/build_sandbox.py",
+            "--image",
+            img,
+            "--min-free-gib",
+            str(max(1, int(min_free_gib))),
+        ]
+        if skip_build:
+            cmd.append("--skip-build")
+        log_dir = self.repo_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"ui-job-{run_id}.log"
+        meta: dict[str, Any] = {
+            "run_id": run_id,
+            "mode": "sandbox_verify" if skip_build else "sandbox_build",
+            "challenge": img,
+            "platform": "docker",
+            "models": [],
+            "command": [],
+            "msg_port": 0,
+            "status": "running",
+            "waiting_for_login": False,
+            "pid": None,
+            "exit_code": None,
+            "log_path": str(log_path.relative_to(self.repo_root)).replace("\\", "/"),
+            "summary": {"image": img, "skip_build": skip_build},
+            "started_at": time.time(),
+            "ended_at": None,
+        }
+        env = build_subprocess_env(self.store)
+        return self._spawn_process_job(
+            run_id=run_id, meta=meta, cmd=cmd, log_path=log_path, env=env
+        )
+
+    async def confirm_login(self, run_id: str) -> dict[str, Any]:
+        """Send Enter to a `--login` subprocess waiting for manual Playwright browser login."""
+        live = self._jobs.get(run_id)
+        if not live or live.done or live.process is None or live.process.stdin is None:
+            return {"ok": False, "message": "该任务当前未在运行或不支持交互式登录确认"}
+        try:
+            live.process.stdin.write(b"\n")
+            await live.process.stdin.drain()
+            live.waiting_for_login = False
+            live.meta["waiting_for_login"] = False
+            live.emit("log", {"line": "[UI] 已发送确认信号 (Enter)，继续执行平台抓取与求解..."})
+            return {"ok": True, "run_id": run_id, "message": "已通知浏览器平台流程继续执行"}
+        except Exception as exc:
+            return {"ok": False, "message": f"发送登录确认信号失败: {exc}"}
+
+    def list_jobs(self, limit: int = 50, thread_id: str | None = None) -> list[dict[str, Any]]:
+        rows = self.store.list_solve_jobs(limit=limit, thread_id=thread_id)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            live = self._jobs.get(row["run_id"])
+            if live:
+                row["running"] = not live.done
+                row["status"] = str(live.meta.get("status") or ("running" if not live.done else "completed"))
+                row["summary"] = dict(live.meta.get("summary") or row.get("summary") or {})
+                row["waiting_for_login"] = live.waiting_for_login
+                row["flags_detected"] = list(live.flags_detected)
+                row["log_lines"] = len(live.lines)
+            else:
+                if row["status"] == "running":
+                    row["status"] = "interrupted"
+                row["running"] = False
+                row["waiting_for_login"] = False
+                row["flags_detected"] = (row.get("summary") or {}).get("flags_detected", [])
+            out.append(row)
+        return out
+
+    def _remove_job_files(self, run_id: str, log_path: str = "") -> None:
+        if log_path:
+            lp = (self.repo_root / log_path).resolve()
+            if lp.is_relative_to(self.repo_root) and lp.is_file():
+                with contextlib.suppress(OSError):
+                    lp.unlink()
+        ev_path = self.repo_root / ".runtime" / "solver_events" / f"{run_id}.jsonl"
+        if ev_path.is_file():
+            with contextlib.suppress(OSError):
+                ev_path.unlink()
+
+    async def delete_job(self, run_id: str) -> dict[str, Any]:
+        """Stop (if active), delete DB record, and remove log + structured event files for a solve job."""
+        live = self._jobs.get(run_id)
+        if live and not live.done:
+            await self.stop_job(run_id)
+        self._jobs.pop(run_id, None)
+        removed = self.store.delete_solve_job(run_id)
+        log_path = str((removed or {}).get("log_path") or (live.meta.get("log_path") if live else "") or "")
+        self._remove_job_files(run_id, log_path)
+        if not removed and not live:
+            return {"ok": False, "run_id": run_id, "message": "未找到该求解任务记录"}
+        return {"ok": True, "deleted": run_id}
+
+    async def stop_thread_jobs(self, thread_id: str) -> list[str]:
+        """Stop all currently running solve jobs associated with a chat thread."""
+        run_ids = set(self.store.list_thread_linked_run_ids(thread_id))
+        for rid, live in list(self._jobs.items()):
+            if str(live.meta.get("thread_id") or "") == thread_id:
+                run_ids.add(rid)
+        stopped: list[str] = []
+        for rid in sorted(run_ids):
+            live = self._jobs.get(rid)
+            if live and not live.done:
+                res = await self.stop_job(rid)
+                if res.get("ok"):
+                    stopped.append(rid)
+        return stopped
+
+    async def cleanup_thread_jobs(self, thread_id: str) -> list[str]:
+        """Stop and delete all solve jobs + log/event files owned by a deleted chat thread."""
+        run_ids = self.store.list_thread_linked_run_ids(thread_id)
+        # Also catch any in-memory live job tagged with this thread_id
+        for rid, live in list(self._jobs.items()):
+            if str(live.meta.get("thread_id") or "") == thread_id and rid not in run_ids:
+                run_ids.append(rid)
+        cleaned: list[str] = []
+        for rid in run_ids:
+            res = await self.delete_job(rid)
+            if res.get("ok"):
+                cleaned.append(rid)
+        return cleaned
+
+    async def prune_finished_jobs(self, thread_id: str | None = None) -> dict[str, Any]:
+        """Delete all non-running solve jobs (completed/failed/stopped/interrupted) and their log files."""
+        jobs = self.list_jobs(limit=200, thread_id=thread_id)
+        removed_ids: list[str] = []
+        for j in jobs:
+            if j.get("running"):
+                continue
+            res = await self.delete_job(str(j["run_id"]))
+            if res.get("ok"):
+                removed_ids.append(str(j["run_id"]))
+        return {"ok": True, "deleted_count": len(removed_ids), "deleted_run_ids": removed_ids}
+
+    def get_job(self, run_id: str) -> dict[str, Any] | None:
+        live = self._jobs.get(run_id)
+        if live:
+            return {
+                **live.meta,
+                "running": not live.done,
+                "waiting_for_login": live.waiting_for_login,
+                "flags_detected": list(live.flags_detected),
+                "recent_logs": [item["data"]["line"] for item in list(live.lines)[-200:]],
+            }
+        row = self.store.get_solve_job(run_id)
+        if not row:
+            return None
+        if row["status"] == "running":
+            row["status"] = "interrupted"
+        row["running"] = False
+        row["waiting_for_login"] = False
+        row["flags_detected"] = list((row.get("summary") or {}).get("flags_detected") or [])
+        row["recent_logs"] = self.read_job_log_tail(row.get("log_path", ""), max_lines=200)
+        return row
+
+    def get_live_job(self, run_id: str) -> LiveSolveJob | None:
+        return self._jobs.get(run_id)
+
+    def read_structured_solver_events(self, run_id: str, limit: int = 120) -> list[dict[str, Any]]:
+        """Read structured UnifiedSolver telemetry events for a run_id."""
+        live = self._jobs.get(run_id)
+        if live and live.solver_events:
+            return [item["data"] for item in list(live.solver_events)[-limit:]]
+        ev_path = self.repo_root / ".runtime" / "solver_events" / f"{run_id}.jsonl"
+        if not ev_path.is_file():
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            for ln in ev_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+                if not ln.strip():
+                    continue
+                try:
+                    parsed = json.loads(ln)
+                    if isinstance(parsed, dict):
+                        out.append(parsed)
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            return []
+        return out
+
+    def read_job_log_tail(self, log_path: str, max_lines: int = 120) -> list[str]:
+        if not log_path:
+            return []
+        p = (self.repo_root / log_path).resolve()
+        if not p.is_relative_to(self.repo_root) or not p.is_file():
+            return []
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            return lines[-max_lines:]
+        except OSError:
+            return []
+
+    def read_trace_progress(
+        self,
+        *,
+        challenge: str = "",
+        run_id: str = "",
+        limit_steps: int = 12,
+    ) -> dict[str, Any]:
+        """Read structured recent tool steps, flags, and cost from matching logs/trace-*.jsonl."""
+        logs_dir = self.repo_root / "logs"
+        if not logs_dir.is_dir():
+            return {}
+        ch_slug = Path(challenge).name.lower() if challenge else ""
+        candidates = sorted(
+            logs_dir.glob("trace-*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        matched: Path | None = None
+        for fp in candidates[:30]:
+            fname = fp.name.lower()
+            if run_id and run_id.lower() in fname:
+                matched = fp
+                break
+            if ch_slug and ch_slug in fname:
+                matched = fp
+                break
+        if matched is None:
+            return {}
+        steps: list[dict[str, Any]] = []
+        status = ""
+        flag = ""
+        cost_usd = 0.0
+        total_events = 0
+        try:
+            with matched.open(encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    total_events += 1
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    et = ev.get("type")
+                    if et == "tool_call":
+                        steps.append(
+                            {
+                                "step": ev.get("step"),
+                                "tool": ev.get("tool"),
+                                "args": str(ev.get("args") or "")[:180],
+                                "result": "",
+                            }
+                        )
+                    elif et == "tool_result" and steps:
+                        steps[-1]["result"] = str(ev.get("result") or "")[:240]
+                    elif et == "finish":
+                        status = str(ev.get("status") or status)
+                        flag = str(ev.get("flag") or flag)
+                        if ev.get("cost_usd") is not None:
+                            cost_usd = float(ev.get("cost_usd") or 0.0)
+        except OSError:
+            return {}
+        return {
+            "trace_file": matched.name,
+            "total_events": total_events,
+            "status": status,
+            "flag": flag,
+            "cost_usd": round(cost_usd, 6),
+            "recent_steps": steps[-limit_steps:],
+        }
+
+    async def stop_job(self, run_id: str) -> dict[str, Any]:
+        live = self._jobs.get(run_id)
+        if not live or live.done or live.process is None:
+            return {"ok": False, "run_id": run_id, "message": "该任务当前未在运行中"}
+        live.meta["status"] = "stopping"
+        live.waiting_for_login = False
+        live.emit("log", {"line": "[UI] 收到停止请求，正在终止进程..."})
+        try:
+            live.process.terminate()
+            try:
+                await asyncio.wait_for(live.process.wait(), timeout=5.0)
+            except TimeoutError:
+                live.process.kill()
+        except ProcessLookupError:
+            pass
+        return {"ok": True, "run_id": run_id, "status": "stopping"}
+
+    async def shutdown_all(self) -> None:
+        """Gracefully terminate all running solve/sandbox child processes on server exit."""
+        running = [rid for rid, j in list(self._jobs.items()) if not j.done and j.process is not None]
+        for rid in running:
+            try:
+                await self.stop_job(rid)
+            except Exception:
+                pass
+
+    async def send_operator_message(self, run_id: str, message: str) -> dict[str, Any]:
+        live = self._jobs.get(run_id)
+        row = live.meta if live else self.store.get_solve_job(run_id)
+        if not row:
+            return {"ok": False, "message": f"未找到运行任务 {run_id}"}
+        port = int(row.get("msg_port") or 0)
+        if port <= 0:
+            return {"ok": False, "message": "仅 Coordinator 协调者模式支持实时注入 Operator 指令。"}
+        try:
+            async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
+                resp = await client.post(
+                    f"http://127.0.0.1:{port}/message",
+                    json={"message": message},
+                )
+            if resp.status_code >= 400:
+                return {"ok": False, "status_code": resp.status_code, "message": resp.text[:300]}
+            if live:
+                live.emit("log", {"line": f"[OPERATOR → COORDINATOR] {message}"})
+            return {"ok": True, "run_id": run_id, "port": port, "response": resp.json()}
+        except Exception as exc:
+            return {"ok": False, "message": f"向 Coordinator (127.0.0.1:{port}) 发送消息失败: {exc}"}
+
+    def list_historical_state_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        try:
+            db_path = (self.repo_root / Settings().challenge_state_db_path).resolve()
+        except Exception:
+            db_path = (self.repo_root / ".runtime/challenge_state.sqlite3").resolve()
+        if not db_path.is_file():
+            return []
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            conn.row_factory = sqlite3.Row
+            with contextlib.closing(conn):
+                runs = conn.execute(
+                    """
+                    SELECT r.run_id, r.platform, r.origin, r.status, r.created_at, r.updated_at,
+                           COUNT(c.native_id) AS challenge_count,
+                           SUM(CASE WHEN c.state = 'solved' THEN 1 ELSE 0 END) AS solved_count
+                    FROM runs r
+                    LEFT JOIN challenges c ON c.run_id = r.run_id
+                    GROUP BY r.run_id
+                    ORDER BY r.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [
+                    {
+                        "run_id": r["run_id"],
+                        "platform": r["platform"],
+                        "origin": r["origin"],
+                        "status": r["status"],
+                        "challenge_count": int(r["challenge_count"] or 0),
+                        "solved_count": int(r["solved_count"] or 0),
+                        "created_at": r["created_at"],
+                        "updated_at": r["updated_at"],
+                    }
+                    for r in runs
+                ]
+        except sqlite3.Error:
+            return []

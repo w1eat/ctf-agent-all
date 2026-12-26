@@ -21,16 +21,23 @@ from backend.tracing import _safe_run_id, observe_exit_signals, prune_run_logs, 
 console = Console()
 
 
+class _NoHttpxInfoFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not (
+            record.levelno < logging.WARNING
+            and record.name.startswith(("httpx", "httpcore"))
+        )
+
+
 def _setup_logging(verbose: bool = False) -> None:
     level = logging.DEBUG if verbose else logging.INFO
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("botocore").setLevel(logging.WARNING)
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
-    logging.getLogger("aiodocker").setLevel(logging.WARNING)
     handler = logging.StreamHandler()
     handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)-8s %(message)s", datefmt="%X"))
+    if not verbose:
+        handler.addFilter(_NoHttpxInfoFilter())
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    for noisy in ("httpx", "httpcore", "botocore", "urllib3", "aiodocker", "openai._base_client"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 @click.command()
@@ -60,7 +67,7 @@ def _setup_logging(verbose: bool = False) -> None:
 @click.option("--login/--no-login", default=None, help="Open headed browser and wait for one manual platform login (overrides .env)")
 @click.option("--coordinator-model", default=None, help="Model for coordinator (default: claude-opus-4-6)")
 @click.option("--writeup-model", default=None, help="Override the model used for Chinese writeups")
-@click.option("--coordinator", default="claude", type=click.Choice(["claude", "codex"]), help="Coordinator backend")
+@click.option("--coordinator", default="claude", type=click.Choice(["ctco", "claude", "codex"]), help="Coordinator backend")
 @click.option(
     "--coordinator-full-access/--no-coordinator-full-access",
     default=None,
@@ -79,6 +86,7 @@ def _setup_logging(verbose: bool = False) -> None:
     help="Max challenge packages prepared concurrently (default: 4)",
 )
 @click.option("--msg-port", default=0, type=int, help="Operator message port (0 = auto)")
+@click.option("--run-id", default=None, help="Explicit run ID (used by Web UI to link job & traces)")
 @click.option("--resume-run", default=None, help="Resume a persisted challenge state run")
 @click.option("-v", "--verbose", is_flag=True, help="Verbose logging")
 def main(
@@ -103,6 +111,7 @@ def main(
     max_challenges: int | None,
     max_preparations: int | None,
     msg_port: int,
+    run_id: str | None,
     resume_run: str | None,
     verbose: bool,
 ) -> None:
@@ -115,7 +124,7 @@ def main(
     settings = Settings()
     if image is not None:
         settings.sandbox_image = image
-    settings.challenge_run_id = resume_run or uuid.uuid4().hex
+    settings.challenge_run_id = resume_run or (run_id.strip() if run_id and run_id.strip() else uuid.uuid4().hex)
     if not resume_run:
         from backend.local_knowledge import pin_local_snapshot
 
@@ -187,8 +196,11 @@ def main(
         settings.challenge_run_id, settings.run_log_stamp
     )
     with log_context:
-        console.print("[bold]CTF Agent v3[/bold]")
-        console.print(f"  Platform: {settings.platform} ({settings.platform_url or settings.ctfd_url})")
+        console.print("[bold]CTCO Solver Swarm[/bold]")
+        if challenge:
+            console.print(f"  Platform: local (single challenge: {challenge})")
+        else:
+            console.print(f"  Platform: {settings.platform} ({settings.platform_url or settings.ctfd_url})")
         console.print(f"  Models: {', '.join(model_specs)}")
         console.print(
             f"  Writeup model: {settings.writeup_model_spec or f'Solver model (fallback: {model_specs[0]})'}"
@@ -409,7 +421,17 @@ async def _run_coordinator(
     console.print(f"[bold]Starting coordinator ({coordinator_backend}, Ctrl+C to stop)...[/bold]\n")
 
     with observe_exit_signals():
-        if coordinator_backend == "codex":
+        if coordinator_backend == "ctco":
+            from backend.agents.ctco_coordinator import run_ctco_coordinator
+            results = await run_ctco_coordinator(
+                settings=settings,
+                model_specs=model_specs,
+                challenges_root=challenges_dir,
+                no_submit=no_submit,
+                coordinator_model=coordinator_model,
+                msg_port=msg_port,
+            )
+        elif coordinator_backend == "codex":
             from backend.agents.codex_coordinator import run_codex_coordinator
             results = await run_codex_coordinator(
                 settings=settings,

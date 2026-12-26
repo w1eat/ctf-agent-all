@@ -399,9 +399,13 @@ def build_prompt(
         ("`report_candidate`" if has_named_tools else "`mcp__solver_checks__report_candidate`") +
         "; it is reported as unverified and does not submit. Do not wait for a full writeup or another solver. "
         "Continue verification in parallel where possible. A rejected candidate refutes only the tested candidate.",
+        "   - Prefer `patch_file` for local edits to workspace scripts (avoid `bash` + Python string-replace one-liners), "
+        "`read_file(path, start_line, end_line)` for large files/spilled outputs, and `pty_start`/`pty_write`/`pty_read` for interactive `gdb` or `nc` sessions.",
         "   - Before treating a value as a final delivery candidate, use " +
         ("`verify_candidate`" if has_named_tools else "`mcp__solver_checks__verify_candidate`") +
-        " with role=delivery, an observed data-flow JSON path, and the real end-to-end verifier command. "
+        " with role=delivery, kind=local (or independent), an observed data-flow JSON path "
+        '(a non-empty JSON array of objects each having keys `name`, `source`, `location`, and `status="observed"`), '
+        "and the real end-to-end verifier command. "
         "The runtime requires exit code 0 and the exact candidate in the output. Intermediate fields, format matches, "
         "structure-only reconstructions and model agreement do not authorize a flag.",
         "   - If an attempt ends without a flag after useful analysis, return `gave_up` with a concise `findings_summary` of observed technical clues and what remains unverified. Do not invent findings.",

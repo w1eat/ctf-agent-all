@@ -1,7 +1,7 @@
 [project]
 name = "ctf-agent-two"
-version = "3.0.0"
-description = "CTF agent v3 — multi-model solver swarm"
+version = "4.1.0"
+description = "CTCO (UI-1) — Conversational CTF Coordinator Web UI & Unified Multi-Model Solver Swarm"
 requires-python = ">=3.14"
 dependencies = [
     "pydantic-ai[bedrock,openai,google]",
@@ -12,6 +12,8 @@ dependencies = [
     "claude-agent-sdk==0.2.156",
     "mcp>=2.2.0",
     "httpx",
+    "starlette",
+    "uvicorn",
     "pyyaml",
     "rich",
     "click",
@@ -37,6 +39,7 @@ ctf-solve = "backend.cli:main"
 ctf-msg = "backend.cli:msg"
 ctf-writeup = "backend.writeup_cli:main"
 ctf-knowledge = "backend.knowledge_cli:main"
+ctf-ui = "backend.web.__main__:main"
 
 [build-system]
 requires = ["hatchling"]

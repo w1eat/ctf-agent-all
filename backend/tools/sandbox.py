@@ -7,6 +7,11 @@ from backend.tools.core import (
     do_bash,
     do_check_findings,
     do_list_files,
+    do_patch_file,
+    do_pty_close,
+    do_pty_read,
+    do_pty_start,
+    do_pty_write,
     do_read_file,
     do_web_fetch,
     do_webhook_create,
@@ -84,7 +89,12 @@ async def verify_candidate(
     kind: str = "local",
     timeout_seconds: int = 120,
 ) -> str:
-    """Run the runtime-owned end-to-end verifier and record its observed proof."""
+    """Run the runtime-owned end-to-end verifier and record its observed proof.
+
+    Requires role='delivery', kind='local' or 'independent', a real command exiting 0
+    that outputs the exact candidate flag, and data_flow_path pointing to a JSON array file
+    where every object has keys: {"name": "...", "source": "...", "location": "...", "status": "observed"}.
+    """
     from backend.tools.candidate import do_verify_candidate
 
     return await do_verify_candidate(
@@ -107,14 +117,58 @@ async def assign_experiment(ctx: RunContext[SolverDeps], target_agent_id: str, e
     return await assign(target_agent_id, experiment)
 
 
-async def read_file(ctx: RunContext[SolverDeps], path: str) -> str:
-    """Read a file from the container. For distfiles use paths like /challenge/distfiles/readme.txt."""
-    return await do_read_file(ctx.deps.sandbox, path)
+async def read_file(
+    ctx: RunContext[SolverDeps],
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    """Read a file from the container, optionally sliced by 1-indexed start_line/end_line."""
+    return await do_read_file(ctx.deps.sandbox, path, start_line=start_line, end_line=end_line)
 
 
 async def write_file(ctx: RunContext[SolverDeps], path: str, content: str) -> str:
     """Write a file into the container."""
     return await do_write_file(ctx.deps.sandbox, path, content)
+
+
+async def patch_file(
+    ctx: RunContext[SolverDeps],
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+) -> str:
+    """Apply a local text replacement to a file inside the container without rewriting the whole file."""
+    return await do_patch_file(ctx.deps.sandbox, path, old_text, new_text, replace_all=replace_all)
+
+
+async def pty_start(ctx: RunContext[SolverDeps], session_id: str, command: str = "bash") -> str:
+    """Start a persistent interactive tmux session in /challenge/workspace (for gdb, nc, REPL)."""
+    return await do_pty_start(ctx.deps.sandbox, session_id, command=command)
+
+
+async def pty_write(
+    ctx: RunContext[SolverDeps],
+    session_id: str,
+    input_text: str,
+    press_enter: bool = True,
+    wait_seconds: float = 0.5,
+) -> str:
+    """Send input to an active PTY session and return captured terminal output."""
+    return await do_pty_write(
+        ctx.deps.sandbox, session_id, input_text, press_enter=press_enter, wait_seconds=wait_seconds
+    )
+
+
+async def pty_read(ctx: RunContext[SolverDeps], session_id: str, tail_lines: int = 150) -> str:
+    """Read recent pane output from an active PTY session."""
+    return await do_pty_read(ctx.deps.sandbox, session_id, tail_lines=tail_lines)
+
+
+async def pty_close(ctx: RunContext[SolverDeps], session_id: str) -> str:
+    """Terminate a persistent PTY session inside the container."""
+    return await do_pty_close(ctx.deps.sandbox, session_id)
 
 
 async def list_files(ctx: RunContext[SolverDeps], path: str = "/challenge/distfiles") -> str:

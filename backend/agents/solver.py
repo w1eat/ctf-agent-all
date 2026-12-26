@@ -73,6 +73,11 @@ from backend.tools.sandbox import (
     check_findings,
     list_files,
     notify_coordinator,
+    patch_file,
+    pty_close,
+    pty_read,
+    pty_start,
+    pty_write,
     read_file,
     report_candidate,
     report_experiment,
@@ -126,6 +131,24 @@ class TracingToolset(WrapperToolset[SolverDeps]):
 
         result_str = str(result) if result is not None else ""
         self.tracer.tool_result(name, result_str, step)
+        arg_val = (
+            tool_args.get("command")
+            or tool_args.get("path")
+            or tool_args.get("url")
+            or tool_args.get("query")
+            or tool_args.get("flag")
+            or tool_args
+        )
+        arg_preview = str(arg_val).replace("\r", " ").replace("\n", " ")[:120]
+        out_preview = result_str.replace("\r", " ").replace("\n", " ")[:160]
+        logger.info(
+            "[%s Step %d] %s(%s) -> %s",
+            getattr(ctx.deps, "challenge_name", "solver"),
+            step,
+            name,
+            arg_preview,
+            out_preview,
+        )
 
         loop_status = None if name in coordination_tools else self.loop_detector.observe(name, tool_args, result)
         if loop_status == "warn":
@@ -152,7 +175,7 @@ class TracingToolset(WrapperToolset[SolverDeps]):
 
 def _build_toolset(deps: SolverDeps) -> FunctionToolset[SolverDeps]:
     """Build the raw toolset for a solver agent."""
-    tools = [bash, bash_checked, report_experiment, report_candidate, verify_candidate, assign_experiment, read_file, write_file, list_files, submit_flag, submit_artifact, confirm_submission, web_fetch,
+    tools = [bash, bash_checked, report_experiment, report_candidate, verify_candidate, assign_experiment, read_file, write_file, patch_file, pty_start, pty_write, pty_read, pty_close, list_files, submit_flag, submit_artifact, confirm_submission, web_fetch,
              webhook_create, webhook_get_requests, check_findings, notify_coordinator, request_coordinator,
              check_coordinator_request]
     if callable(getattr(getattr(deps, "platform", None), "interact_challenge", None)):

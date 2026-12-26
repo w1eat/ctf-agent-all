@@ -26,8 +26,11 @@ __pycache__/
 logs/
 challenges/
 reports/
+work/
 work_*/
 output/
+frontend/node_modules/
+frontend/dist/
 solve_status_scan.json
 sandbox/adshield_verify/
 sandbox/ida_mcp_audit/

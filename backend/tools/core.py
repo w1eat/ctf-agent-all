@@ -2,13 +2,17 @@
 
 import json
 import logging
+import re
 import shlex
 import tempfile
+import uuid
 from pathlib import Path
 
 import httpx
 
 MAX_OUTPUT = 24_000
+SPILL_THRESHOLD = 12_000
+_SAFE_PTY_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 logger = logging.getLogger(__name__)
 _REJECTION_REVIEW = (
     "\n[review] This verdict concerns the exact submitted candidate. "
@@ -33,9 +37,36 @@ def exact_flag_confirmed(platform, challenge_name: str, flag: str, status: str) 
 def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
     if len(text) <= limit:
         return text
+    head_len = int(limit * 0.65)
+    tail_len = max(1000, int(limit * 0.28))
     lines = text.split("\n")
-    head = "\n".join(lines[:200])
-    return head[:limit] + f"\n... [truncated — {len(text)} total chars, {len(lines)} lines]"
+    return (
+        f"{text[:head_len]}\n\n"
+        f"... [truncated middle — {len(text)} total chars, {len(lines)} lines] ...\n\n"
+        f"{text[-tail_len:]}"
+    )
+
+
+async def _spill_or_truncate(sandbox, text: str, prefix: str = "bash", limit: int = SPILL_THRESHOLD) -> str:
+    """Persist oversized output inside /challenge/workspace/.tool_outputs/ and return head + tail + path."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    spill_path = f"/challenge/workspace/.tool_outputs/{prefix}_{uuid.uuid4().hex[:10]}.txt"
+    note = f"{len(text)} total chars, {len(lines)} lines"
+    if sandbox is not None and callable(getattr(sandbox, "write_file", None)):
+        try:
+            await sandbox.exec("mkdir -p /challenge/workspace/.tool_outputs", timeout_s=5)
+            await sandbox.write_file(spill_path, text)
+            note = (
+                f"full output ({len(text)} chars, {len(lines)} lines) saved to {spill_path} — "
+                f"use read_file(path={spill_path!r}, start_line=..., end_line=...) to inspect"
+            )
+        except Exception:
+            pass
+    head_len = max(2000, int(limit * 0.6))
+    tail_len = max(1500, int(limit * 0.3))
+    return f"{text[:head_len]}\n\n... [{note}] ...\n\n{text[-tail_len:]}"
 
 
 async def do_bash(sandbox, command: str, timeout_seconds: int = 60) -> str:
@@ -51,10 +82,15 @@ async def do_bash(sandbox, command: str, timeout_seconds: int = 60) -> str:
     if result.exit_code != 0:
         parts.append(f"[exit {result.exit_code}]")
     out = "\n".join(parts).strip() or "(no output)"
-    return _truncate(out)
+    return await _spill_or_truncate(sandbox, out, prefix="bash", limit=SPILL_THRESHOLD)
 
 
-async def do_read_file(sandbox, path: str) -> str:
+async def do_read_file(
+    sandbox,
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
     try:
         data = await sandbox.read_file(path)
     except Exception as e:
@@ -76,9 +112,24 @@ async def do_read_file(sandbox, path: str) -> str:
                 f"  exiftool {path}\n"
                 f"  binwalk {path}"
             )
-        return _truncate(data.decode("utf-8", errors="replace"))
+        text = data.decode("utf-8", errors="replace")
+    elif isinstance(data, str):
+        text = data
+    else:
+        return str(data)
 
-    return _truncate(data) if isinstance(data, str) else data
+    if start_line is not None or end_line is not None:
+        all_lines = text.splitlines()
+        total = len(all_lines)
+        s = max(1, int(start_line or 1))
+        e = min(total, int(end_line or (s + 200 - 1)))
+        if s > total:
+            return f"(file has {total} lines; start_line={s} is past EOF)"
+        numbered = [f"{ln}: {all_lines[ln - 1]}" for ln in range(s, max(s, e + 1))]
+        header = f"[{path} lines {s}-{e} of {total}]\n"
+        return _truncate(header + "\n".join(numbered))
+
+    return _truncate(text)
 
 
 async def do_write_file(sandbox, path: str, content: str) -> str:
@@ -87,6 +138,124 @@ async def do_write_file(sandbox, path: str, content: str) -> str:
         return f"Written {len(content)} bytes to {path}"
     except Exception as e:
         return f"Error writing file: {e}"
+
+
+async def do_patch_file(
+    sandbox,
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+) -> str:
+    """Apply an exact local substring replacement to a text file inside the sandbox."""
+    if not old_text:
+        return "Error patching file: old_text must not be empty."
+    try:
+        raw = await sandbox.read_file(path)
+    except Exception as e:
+        return f"Error reading file for patch: {e}"
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    count = text.count(old_text)
+    if count == 0:
+        return f"Error patching {path}: old_text not found."
+    if count > 1 and not replace_all:
+        return (
+            f"Error patching {path}: old_text matched {count} times; "
+            "include more surrounding context or pass replace_all=True."
+        )
+    updated = text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
+    try:
+        await sandbox.write_file(path, updated)
+    except Exception as e:
+        return f"Error writing patched file: {e}"
+    replaced = count if replace_all else 1
+    return f"Patched {path} ({replaced} replacement(s), now {len(updated)} bytes)."
+
+
+def _validate_pty_session(session_id: str) -> str:
+    sid = (session_id or "").strip()
+    if not _SAFE_PTY_SESSION_RE.fullmatch(sid):
+        raise ValueError("session_id must match [A-Za-z0-9_-]{1,32}")
+    return f"ctco_{sid}"
+
+
+async def do_pty_start(sandbox, session_id: str, command: str = "bash") -> str:
+    """Start a persistent interactive tmux terminal session inside the sandbox (gdb/nc/REPL)."""
+    try:
+        tmux_name = _validate_pty_session(session_id)
+    except ValueError as exc:
+        return f"PTY error: {exc}"
+    cmd = (command or "bash").strip()
+    check = await sandbox.exec("command -v tmux >/dev/null 2>&1", timeout_s=5)
+    if check.exit_code != 0:
+        return "PTY unavailable: tmux is not installed in this container; use bash or python pexpect."
+    q_name = shlex.quote(tmux_name)
+    q_cmd = shlex.quote(cmd)
+    res = await sandbox.exec(
+        f"tmux kill-session -t {q_name} 2>/dev/null || true; "
+        f"tmux new-session -d -s {q_name} -c /challenge/workspace {q_cmd} && sleep 0.3 && "
+        f"tmux capture-pane -pt {q_name} -S -80",
+        timeout_s=15,
+    )
+    if res.exit_code != 0:
+        return f"PTY start failed: {res.stderr.strip() or res.stdout.strip()}"
+    out = res.stdout.strip() or "(session started, no initial output)"
+    return f"[PTY `{session_id}` started]\n{_truncate(out, 8000)}"
+
+
+async def do_pty_write(
+    sandbox,
+    session_id: str,
+    input_text: str,
+    press_enter: bool = True,
+    wait_seconds: float = 0.5,
+) -> str:
+    """Send input to a running persistent PTY session and capture updated pane output."""
+    try:
+        tmux_name = _validate_pty_session(session_id)
+    except ValueError as exc:
+        return f"PTY error: {exc}"
+    q_name = shlex.quote(tmux_name)
+    q_text = shlex.quote(input_text)
+    wait_s = max(0.05, min(float(wait_seconds or 0.5), 10.0))
+    enter_part = f" && tmux send-keys -t {q_name} Enter" if press_enter else ""
+    res = await sandbox.exec(
+        f"tmux send-keys -t {q_name} -l -- {q_text}{enter_part} && sleep {wait_s:.2f} && "
+        f"tmux capture-pane -pt {q_name} -S -150",
+        timeout_s=max(15, int(wait_s) + 10),
+    )
+    if res.exit_code != 0:
+        return f"PTY write failed (is session `{session_id}` active?): {res.stderr.strip()}"
+    out = res.stdout.strip() or "(no visible output)"
+    return await _spill_or_truncate(sandbox, out, prefix=f"pty_{session_id}", limit=8000)
+
+
+async def do_pty_read(sandbox, session_id: str, tail_lines: int = 150) -> str:
+    """Read recent output from a running persistent PTY session."""
+    try:
+        tmux_name = _validate_pty_session(session_id)
+    except ValueError as exc:
+        return f"PTY error: {exc}"
+    n_lines = max(20, min(int(tail_lines or 150), 1000))
+    q_name = shlex.quote(tmux_name)
+    res = await sandbox.exec(f"tmux capture-pane -pt {q_name} -S -{n_lines}", timeout_s=10)
+    if res.exit_code != 0:
+        return f"PTY read failed (session `{session_id}` not found): {res.stderr.strip()}"
+    out = res.stdout.strip() or "(empty pane)"
+    return await _spill_or_truncate(sandbox, out, prefix=f"pty_{session_id}", limit=8000)
+
+
+async def do_pty_close(sandbox, session_id: str) -> str:
+    """Close a persistent PTY session inside the sandbox."""
+    try:
+        tmux_name = _validate_pty_session(session_id)
+    except ValueError as exc:
+        return f"PTY error: {exc}"
+    q_name = shlex.quote(tmux_name)
+    res = await sandbox.exec(f"tmux kill-session -t {q_name}", timeout_s=10)
+    if res.exit_code != 0:
+        return f"PTY session `{session_id}` was already closed."
+    return f"PTY session `{session_id}` closed."
 
 
 async def do_list_files(sandbox, path: str = "/challenge/distfiles") -> str:
