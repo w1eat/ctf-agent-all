@@ -4,6 +4,44 @@ All notable changes to **CTF Agent All (CTCO)** are documented in this file.
 
 ---
 
+## [UI-2] - 2026-12-26
+
+### 🛡️ 协作模式实战重构、协调器中途纠偏闭环与全栈稳定性加固
+
+本次更新围绕真实多题并发 CTF 实战体验，完成了**协作模式收敛与长时未解自动升级**、**协调器对运行中 Solver 的异常预警与实时纠偏通道**、**非阻塞毫秒级停止与事件驱动唤醒**，并基于 4 路全栈深度代码审计集中修复了 25+ 项前后端、协议、沙箱与持久化隐患。
+
+### ✨ 新增功能（Added）
+- **协作模式重构为 3 个实战模式 + 长时未解自动升级**：
+  - **🧭 自主指挥官模式（`auto`，默认主战）**：多题并发派发 Docker `UnifiedSolver`，事件驱动等待与中途纠偏；当单题达到长时未解阈值（默认 ≥30 步或 ≥240 秒，可在设置页自定义）时，自动触发二阶段升级：**① 规划审阅复盘已有线索与排除项 → ② 难题多路攻坚（多模型 Swarm Race）**。
+  - **⚡ 难题多路攻坚模式（`swarm_race`）**：针对高难/卡壳单题先快速规划审阅，再并发派发多模型/多路 Solver 竞速，首家验证 Flag 立即止损释放资源。
+  - **📋 规划审阅模式（`plan`）**：代码级强制裁剪为严格只读工具集，只做侦察、离线知识库检索与攻坚规划，不执行攻击/改文件/提交。
+  - **🩺 0-Token 一键环境体检（`GET /api/doctor` & `/doctor`）**：替代高耗 Token 的 3 路只读巡检，瞬间体检大脑配置、Docker 沙箱、题库、离线知识库、MCP 与运行任务状态。
+- **协调器对运行中 Solver 的实时监工与中途纠偏闭环**：
+  - `UnifiedSolver` 自动检测连续靶机 502/超时、连续 `verify_candidate` 失败、连续循环告警及长时未解阈值，即时写入 `solver_alert` 遥测事件并唤醒协调器。
+  - 新增协调器工具 **`guide_solve_job(run_id, guidance)`** 与 API **`POST /api/jobs/{run_id}/guide`**（及右侧「求解流」/「求解任务」面板实时纠偏输入框），通过 `.runtime/solver_guidance/<run_id>.jsonl` 将纠偏指导以 `<coordinator_guidance>` 实时注入运行中 Solver 下一步上下文，无需杀进程、保留沙箱现场。
+- **事件驱动等待工具 `wait_for_solve_jobs`**：
+  - 任意子代理出 Flag、发出卡点预警、结束、用户追加指令（steer）或点击停止时 0ms 立即唤醒；`CoordinatorHooks` 同步拦截 `run_shell` 中的 `Start-Sleep` / `sleep` 阻塞盲等。
+
+### 🐛 修复与稳定性加固（Fixed）
+- **停止阻塞与 Docker 容器泄漏**：
+  - `POST /api/chat/threads/{tid}/stop` 与 `/api/jobs/{run_id}/stop` 改为非阻塞后台清理，响应降至 `<30ms`；Windows 改为先 `taskkill /F /T /PID` 再杀父进程；全链路（`run_shell`、工具执行、自动压缩、Claude SDK、`UnifiedAgentRuntime`）接入 `cancel_event` 实时竞态中断。
+  - 停止/删除求解任务、关闭服务及启动时按 `io.ctf-agent.project.run=<run_id>` 自动回收 Docker `ctf-sandbox` 容器，根治孤儿容器泄漏；修复 `DockerSandbox.stop()` 提前返回泄漏 `aiohttp` 会话及 `write_file()` 丢失相对子目录的问题。
+- **前端连接池与状态同步**：
+  - 切换对话/卸载组件时自动 `abort()` 非当前 SSE 连接（后台任务仍独立运行并无缝重连），彻底杜绝 HTTP/1.1 6 连接池耗尽卡死；修复 `event: error` 被吞导致的永久转圈、停止自愈、流式自动滚动抢滚轮、检查器 Tab 无法外部切换、审批卡 404 卡死、以及知识库搜索接口返回结构错配导致始终显示 0 条结果的问题。
+  - 去重合并重复的 `📣 子代理自动汇报` 卡片，并在前端 `InterleavedToolStream` 中按 `(agent_role, step)` 原位锚定时间线，不再堆积到底部。
+- **LLM 协议、工具契约与计费修正**：
+  - 修复 Gemini 原生协议发送 `additionalProperties` 报 HTTP 400、思考块混入正文与 API Key 放 URL Query 的问题；修复 Anthropic Prompt Caching `prompt_tokens` / `cache_hit_pct` 算错及连续 `assistant` 合并；修复 `gpt-5.4-mini` / `gpt-4o-mini` 子串匹配阴影、`gpt-5*`/`o*` `max_completion_tokens` 适配与 `openai/*` 路由劫持；补全 `CostTracker` 的 `anthropic` / `gemini` 定价映射。
+  - 修复 `UnifiedSolver` `view_image` 打乱 `assistant -> tool` 顺序、`interact_challenge` 参数报错、`search_analysis_tools` 字段错配、Auto-RAG 返回 `list` 导致死代码、以及硬编码 7 前缀丢弃 `CISCN{}`/`HTB{}` 等任意 Flag 格式的问题。
+- **数据库并发、安全与运维健壮性**：
+  - 修复并发 `POST /chat` 共享 `ApprovalBroker.lock` 死锁、SSE `backlog` 排空丢弃尾帧、删除运行中对话/Job 的外键报错与复活竞态、分叉分支误杀父分支运行中 Solver 的问题。
+  - 修复创建零工具自定义 Agent（`tool_groups=[]`）被误授全权限、切换大脑提供方或 Agent 协议覆盖时旧 API Key 跨提供方泄漏、保存 `••••` 脱敏字符串覆盖真密钥、Windows `.ENV` 大小写绕过路径保护、`run_shell` 超时清空部分输出、以及 `http_request` 无上限读取大体积二进制响应的问题。
+  - 修复 `writeup_cli` 补全忽略 UI 凭据及仅单层扫描、Windows 下外部知识库 `.git` 只读清理失败与本地草稿软链检查绕过等问题。
+
+### ✅ 质量保障（Testing）
+- 新增覆盖反应式唤醒、非阻塞停止与进程树取消、Solver 实时纠偏收件箱与任意 Flag 前缀、Gemini Schema 清洗、Anthropic 缓存计费、零工具 Agent、提供方切换防密钥泄漏、分叉所有权隔离、`/api/doctor`、知识库搜索与三模式边界的回归测试（`pytest`: **31 passed**，`ruff` 0 错误，`ty` 0 诊断，前端 `tsc && vite build` 零错误）。
+
+---
+
 ## [UI-1] - 2026-12-26
 
 ### 🎯 全量迁移至 CTCO 对话式 Web UI 控制台与统一 Agent 运行时

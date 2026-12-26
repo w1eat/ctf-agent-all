@@ -23,6 +23,10 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => req<{ ok: boolean; environment: any }>('/api/health'),
+  doctor: () =>
+    req<{ ok: boolean; token_cost: number; active_jobs: number; checks: Array<{ id: string; name: string; ok: boolean; detail: string }> }>(
+      '/api/doctor',
+    ),
 
   // Brain & Settings
   getBrain: () => req<{ config: any; presets: any[] }>('/api/brain'),
@@ -148,6 +152,11 @@ export const api = {
     req<any>(`/api/jobs/${encodeURIComponent(runId)}/message`, {
       method: 'POST',
       body: JSON.stringify({ message }),
+    }),
+  guideJob: (runId: string, guidance: string) =>
+    req<any>(`/api/jobs/${encodeURIComponent(runId)}/guide`, {
+      method: 'POST',
+      body: JSON.stringify({ guidance }),
     }),
   confirmJobLogin: (runId: string) =>
     req<any>(`/api/jobs/${encodeURIComponent(runId)}/confirm-login`, { method: 'POST' }),

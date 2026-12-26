@@ -112,6 +112,9 @@ class SolverEnvConfig(BaseModel):
         for field in SECRET_FIELDS:
             saved_val = str(data.pop(field, "") or "").strip()
             env_val = str(getattr(env_fallback, field, "") or "").strip() if env_fallback else ""
+            # Settings.ctfd_pass defaults to "admin" even when no .env/CTFD_PASS is configured
+            if field == "ctfd_pass" and env_val == "admin" and not os.environ.get("CTFD_PASS"):
+                env_val = ""
             effective = saved_val or env_val
             masked_secrets[field] = {
                 "configured": bool(effective),
@@ -205,8 +208,9 @@ def save_solver_env_config(store: WebUIStore, patch: dict[str, Any]) -> SolverEn
                 current[target] = ""
             continue
         if k in SECRET_FIELDS:
-            if v is not None and str(v).strip() != "":
-                current[k] = str(v).strip()
+            s_val = str(v).strip() if v is not None else ""
+            if s_val and "••••" not in s_val:
+                current[k] = s_val
         elif k in current and v is not None:
             current[k] = v
     current["custom_env_vars"] = custom_map
@@ -230,6 +234,7 @@ def build_subprocess_env(
     brain = brain_cfg or load_brain_config(store)
 
     # 1. Auto-inherit UI Brain credentials so users who only configured the Brain Modal can solve immediately
+    brain_set_ds_base = False
     if cfg.inherit_brain_credentials and brain.is_configured():
         bkey = brain.resolved_api_key()
         bbase = brain.base_url.rstrip("/")
@@ -239,12 +244,19 @@ def build_subprocess_env(
             if bbase:
                 ds_base = bbase[:-3] if bbase.endswith("/v1") else bbase
                 env["DEEPSEEK_BASE_URL"] = ds_base
+                brain_set_ds_base = True
+            if brain.model and not cfg.model_name:
+                env["MODEL_NAME"] = f"deepseek/{brain.model}" if "/" not in brain.model else brain.model
         elif brain.protocol == "anthropic":
             if bkey and not cfg.anthropic_api_key:
                 env["ANTHROPIC_API_KEY"] = bkey
+            if brain.model and not cfg.model_name:
+                env["MODEL_NAME"] = f"anthropic/{brain.model}" if "/" not in brain.model else brain.model
         elif brain.protocol == "gemini":
             if bkey and not cfg.gemini_api_key:
                 env["GEMINI_API_KEY"] = bkey
+            if brain.model and not cfg.model_name:
+                env["MODEL_NAME"] = f"google/{brain.model}" if "/" not in brain.model else brain.model
         else:
             if bkey and not cfg.openai_api_key:
                 env["OPENAI_API_KEY"] = bkey
@@ -261,7 +273,11 @@ def build_subprocess_env(
         "BASE_URL": cfg.base_url,
         "API_KEY": cfg.api_key,
         "DEEPSEEK_API_KEY": cfg.deepseek_api_key,
-        "DEEPSEEK_BASE_URL": cfg.deepseek_base_url,
+        "DEEPSEEK_BASE_URL": (
+            ""
+            if (brain_set_ds_base and cfg.deepseek_base_url.rstrip("/") == "https://api.deepseek.com")
+            else cfg.deepseek_base_url
+        ),
         "OPENAI_API_KEY": cfg.openai_api_key,
         "ANTHROPIC_API_KEY": cfg.anthropic_api_key,
         "GEMINI_API_KEY": cfg.gemini_api_key,

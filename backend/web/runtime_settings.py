@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,9 +15,40 @@ from backend.web.store import WebUIStore
 RUNTIME_SETTINGS_KEY = "ctf_agent_runtime_settings"
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "max"]
-AgentMode = Literal["standard", "expert", "team", "parallel"]
+AgentMode = Literal["auto", "swarm_race", "plan", "standard", "expert", "team", "parallel"]
 ExpertDomain = Literal["all", "pwn", "web", "reverse", "crypto", "misc", "ai_security"]
 ApprovalPolicy = Literal["auto_safe", "confirm_launch", "ask_all", "readonly"]
+
+CANONICAL_MODE_MAP: dict[str, str] = {
+    "auto": "auto",
+    "standard": "auto",
+    "expert": "auto",
+    "team": "auto",
+    "swarm_race": "swarm_race",
+    "parallel": "swarm_race",
+    "plan": "plan",
+}
+
+COLLABORATION_MODES: list[dict[str, str]] = [
+    {
+        "id": "auto",
+        "title": "自主指挥官模式（默认主战）",
+        "short": "自主指挥官",
+        "desc": "CTCO 总协调器全权统筹整场赛事：多题并发派发 Docker UnifiedSolver、事件驱动监听、收到卡点/跑偏预警时实时 `guide_solve_job` 纠偏；若某题长时未解，自动触发【规划审阅 + 难题多路攻坚】升级闭环。",
+    },
+    {
+        "id": "swarm_race",
+        "title": "难题多路攻坚模式（Swarm Race）",
+        "short": "难题多路攻坚",
+        "desc": "针对单道高难/卡壳题，先快速做【规划审阅】梳理攻击面，再同时派发 2~3 个不同模型或切入点的 Solver 协同竞速（共享线索），首家验证 Flag 立即止损释放资源。",
+    },
+    {
+        "id": "plan",
+        "title": "规划审阅模式（Plan & Review）",
+        "short": "规划审阅",
+        "desc": "仅执行只读分析、查离线知识库与日志复盘，输出结构化攻击面清单与多路攻坚计划；绝不启动攻击、不修改文件、不提交 Flag，待你审阅拍板后再转入实战。",
+    },
+]
 
 EFFORT_PRESETS: dict[str, dict[str, Any]] = {
     "off": {
@@ -92,6 +124,8 @@ def normalize_solver_model_spec(spec: str, cfg: Any = None) -> str:
     if low.startswith("gemini"):
         return f"google/{raw}"
     if low.startswith("claude"):
+        if getattr(cfg, "anthropic_api_key", "") or bool(os.environ.get("ANTHROPIC_API_KEY")):
+            return f"anthropic/{raw}"
         return f"claude-sdk/{raw}"
     if has_base_url:
         return f"openai/{raw}"
@@ -100,7 +134,24 @@ def normalize_solver_model_spec(spec: str, cfg: Any = None) -> str:
     return f"openai/{raw}"
 
 
-def _default_solver_models() -> list[str]:
+def _default_solver_models(store: WebUIStore | None = None) -> list[str]:
+    if store is not None:
+        try:
+            from backend.web.llm_brain import load_brain_config
+
+            brain = load_brain_config(store)
+            if brain.is_configured() and brain.model:
+                if brain.provider == "deepseek":
+                    return [f"deepseek/{brain.model}" if "/" not in brain.model else brain.model]
+                if brain.protocol == "anthropic":
+                    return [f"anthropic/{brain.model}" if "/" not in brain.model else brain.model]
+                if brain.protocol == "gemini":
+                    return [f"google/{brain.model}" if "/" not in brain.model else brain.model]
+                if brain.provider == "ollama":
+                    return [f"ollama/{brain.model}" if "/" not in brain.model else brain.model]
+                return [f"openai/{brain.model}" if "/" not in brain.model else brain.model]
+        except Exception:
+            pass
     try:
         cfg = Settings()
         if cfg.model_name:
@@ -135,8 +186,10 @@ class AgentRuntimeSettings(BaseModel):
     custom_instructions: str = ""
 
     # 2. Execution / Collaboration Mode & Step Budgets
-    agent_mode: AgentMode = "standard"
+    agent_mode: AgentMode = "auto"
     expert_domain: ExpertDomain = "all"
+    auto_escalate_stall_steps: int = Field(default=30, ge=8, le=200)
+    auto_escalate_stall_seconds: int = Field(default=240, ge=30, le=3600)
     max_steps_standard: int = Field(default=200, ge=5, le=1000)
     max_steps_team_recon: int = Field(default=10, ge=2, le=100)
     max_steps_team_exploit: int = Field(default=200, ge=5, le=1000)
@@ -167,20 +220,29 @@ class AgentRuntimeSettings(BaseModel):
     response_language: Literal["zh", "en", "bilingual"] = "zh"
 
 
+def canonical_agent_mode(mode: str) -> str:
+    return CANONICAL_MODE_MAP.get(str(mode or "auto").strip().lower(), "auto")
+
+
 def load_runtime_settings(store: WebUIStore) -> AgentRuntimeSettings:
     raw = store.get_setting(RUNTIME_SETTINGS_KEY)
     if raw:
         try:
-            return AgentRuntimeSettings.model_validate(raw)
+            data = dict(raw)
+            if "agent_mode" in data:
+                data["agent_mode"] = canonical_agent_mode(str(data["agent_mode"]))
+            return AgentRuntimeSettings.model_validate(data)
         except Exception:
             pass
-    return AgentRuntimeSettings()
+    return AgentRuntimeSettings(default_models=_default_solver_models(store))
 
 
 def save_runtime_settings(store: WebUIStore, patch: dict[str, Any]) -> AgentRuntimeSettings:
     current = load_runtime_settings(store).model_dump()
     for k, v in patch.items():
-        if k in current and v is not None:
+        if k == "agent_mode" and v is not None:
+            current["agent_mode"] = canonical_agent_mode(str(v))
+        elif k in current and v is not None:
             current[k] = v
     cfg = AgentRuntimeSettings.model_validate(current)
     store.set_setting(RUNTIME_SETTINGS_KEY, cfg.model_dump())
@@ -188,6 +250,6 @@ def save_runtime_settings(store: WebUIStore, patch: dict[str, Any]) -> AgentRunt
 
 
 def reset_runtime_settings(store: WebUIStore) -> AgentRuntimeSettings:
-    cfg = AgentRuntimeSettings()
+    cfg = AgentRuntimeSettings(default_models=_default_solver_models(store))
     store.set_setting(RUNTIME_SETTINGS_KEY, cfg.model_dump())
     return cfg

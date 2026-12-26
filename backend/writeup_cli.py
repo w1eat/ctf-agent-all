@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -402,7 +403,7 @@ def audit_writeups(challenges_dir: Path, challenge_names: tuple[str, ...] = ()) 
     from backend.writeup_evidence import load_command_evidence, safe_path, validated_artifacts
 
     rows = []
-    for writeup in sorted(challenges_dir.glob("*/writeup.md")):
+    for writeup in sorted(challenges_dir.rglob("writeup.md")):
         challenge = writeup.parent
         issues = []
         try:
@@ -454,13 +455,44 @@ async def run_backfill(
     challenge_names: tuple[str, ...] = (),
     upgrade_format: bool = False,
 ) -> tuple[int, list[str]]:
+    # Merge UI-managed credentials into Settings so Web UI backfill works without .env
+    norm_spec_fn: Any = None
+    try:
+        from backend.web.env_config import build_subprocess_env
+        from backend.web.runtime_settings import normalize_solver_model_spec
+        from backend.web.store import WebUIStore
+
+        norm_spec_fn = normalize_solver_model_spec
+        ui_env = build_subprocess_env(WebUIStore())
+        for env_k in (
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_BASE_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "API_KEY",
+            "BASE_URL",
+            "MODEL_NAME",
+            "WRITEUP_MODEL_SPEC",
+        ):
+            if ui_env.get(env_k) and not os.environ.get(env_k):
+                os.environ[env_k] = ui_env[env_k]
+    except Exception:
+        pass
+
     settings = Settings()
     settings.challenge_run_id = run_id
     if model_spec:
         settings.writeup_model_spec = model_spec
-    default_model = settings.writeup_model_spec or (
-        f"openai/{settings.model_name}" if settings.model_name else DEFAULT_MODELS[0]
-    )
+    raw_default = settings.writeup_model_spec or settings.model_name
+    if raw_default:
+        default_model = (
+            norm_spec_fn(raw_default, settings)
+            if callable(norm_spec_fn)
+            else (raw_default if "/" in raw_default else f"openai/{raw_default}")
+        )
+    else:
+        default_model = DEFAULT_MODELS[0]
     manager = WriteupManager(settings, default_model_spec=default_model)
     candidates, messages = discover_candidates(run_id, challenges_dir, logs_dir)
     scheduled = 0

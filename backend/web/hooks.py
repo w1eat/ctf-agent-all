@@ -26,8 +26,11 @@ _SECRET_ECHO_RE = re.compile(
 _WIN_BROKEN_CMD_RE = re.compile(
     r"(?i)^(?:ls\s+-[la]+|head\s+-n\s*\d+|tail\s+-n\s*\d+)\b"
 )
+_SHELL_SLEEP_RE = re.compile(
+    r"(?i)^\s*(?:start-sleep\b|sleep\s+\d+|timeout\s+/t\s+\d+|python(?:\d)?\s+-c\s+['\"][^'\"]*time\.sleep\()"
+)
 _FLAG_CANDIDATE_RE = re.compile(
-    r"\b(?:flag|ctf|dasctf|tsec|hwb|qwb|sctf)\{[A-Za-z0-9_\-!@#$%^&*+=:/.,?~]{4,120}\}",
+    r"\b(?:flag|ctf|dasctf|tsec|hwb|qwb|sctf|htb|picoctf|ciscn|wmctf|0ctf|iscc|xctf|nctf|rctf|actf|d3ctf|corctf|sekaictf|uiuctf|hitcon)\{[A-Za-z0-9_\-!@#$%^&*+=:/.,?~]{4,160}\}",
     re.IGNORECASE,
 )
 _PLACEHOLDER_FLAGS = frozenset({
@@ -84,6 +87,13 @@ class CoordinatorHooks:
                     False,
                     "安全护栏拦截：禁止在终端直接打印 `.env` 或原始 API Key / 全部环境变量。"
                     "如需在脚本中使用已注入的环境变量，请直接通过 `$env:KEY` 或 `os.environ['KEY']` 传入请求，不要打印明文。",
+                    None,
+                )
+            if _SHELL_SLEEP_RE.search(cmd):
+                return (
+                    False,
+                    "禁止在 `run_shell` 中执行阻塞式 `Start-Sleep` / `sleep` 盲等！"
+                    "请改用事件驱动工具 `wait_for_solve_jobs(timeout_sec=60)`：只要任意子代理出 Flag/结束或用户追加指令，它会 0ms 立即唤醒并返回最新状态。",
                     None,
                 )
             if os.name == "nt" and _WIN_BROKEN_CMD_RE.search(cmd):
@@ -150,7 +160,11 @@ class CoordinatorHooks:
                 try:
                     svc = build_knowledge_service()
                     res = await asyncio.to_thread(svc.search, kw, limit=2)
-                    hits = (res.get("results") or res.get("hits") or []) if isinstance(res, dict) else []
+                    hits = (
+                        list(res)
+                        if isinstance(res, list)
+                        else ((res.get("results") or res.get("hits") or []) if isinstance(res, dict) else [])
+                    )
                     if hits:
                         lines = [
                             f"- `{h.get('document_id') or h.get('id')}` {h.get('title', '')}: {str(h.get('snippet') or '')[:160]}"
@@ -167,28 +181,44 @@ class CoordinatorHooks:
                     pass
 
         # 4. Anti-Duplication & Active-Solver Pulse: immediately surface finished/flagged subagents
-        if tool_name in {"list_solve_jobs", "get_solve_job_logs", "start_solve_job", "stop_solve_job"}:
+        if tool_name in {
+            "list_solve_jobs",
+            "get_solve_job_logs",
+            "start_solve_job",
+            "stop_solve_job",
+            "wait_for_solve_jobs",
+            "guide_solve_job",
+        }:
             self._steps_since_job_check = 0
         elif tool_name in {"run_shell", "write_workspace_file", "patch_workspace_file", "http_request"}:
             self._steps_since_job_check += 1
             linked_ids = self.store.list_thread_linked_run_ids(self.thread_id)
             if linked_ids:
+                board_by_run = {
+                    str(b.get("solver_run_id") or ""): b
+                    for b in self.store.list_board_items(self.thread_id)
+                    if b.get("solver_run_id")
+                }
                 ready_alerts: list[str] = []
                 active_names: list[str] = []
                 for rid in linked_ids:
                     job = self.job_manager.get_job(rid)
                     if not job:
                         continue
+                    b_row = board_by_run.get(rid)
+                    already_done_on_board = bool(
+                        b_row and (b_row.get("submitted") or b_row.get("status") == "solved")
+                    )
                     ch = str(job.get("challenge") or rid)
                     flags = list(job.get("flags_detected") or [])
                     if job.get("running"):
                         active_names.append(f"{ch}({rid[:8]})")
-                        if flags and f"flag:{rid}" not in self._surfaced_finished_runs:
+                        if flags and not already_done_on_board and f"flag:{rid}" not in self._surfaced_finished_runs:
                             self._surfaced_finished_runs.add(f"flag:{rid}")
                             ready_alerts.append(
                                 f"🏁 `{ch}` (`run_id={rid}`) 已检测到 Flag: {' | '.join(flags[-2:])}"
                             )
-                    elif rid not in self._surfaced_finished_runs:
+                    elif not already_done_on_board and rid not in self._surfaced_finished_runs:
                         self._surfaced_finished_runs.add(rid)
                         if flags:
                             ready_alerts.append(
@@ -216,9 +246,10 @@ class CoordinatorHooks:
         board = self.store.list_board_items(self.thread_id)
         active_board = [b["challenge_name"] for b in board if b["status"] in {"solving", "candidate"}]
         unreported_flags: list[str] = []
-        for j in self.job_manager.list_jobs(limit=10):
+        for j in self.job_manager.list_jobs(limit=15, thread_id=self.thread_id):
             if j.get("flags_detected") and not any(
-                b["solver_run_id"] == j["run_id"] and b["submitted"] for b in board
+                b["solver_run_id"] == j["run_id"] and (b["submitted"] or b["status"] == "solved")
+                for b in board
             ):
                 unreported_flags.append(f"{j.get('challenge') or j['run_id']} ({j['run_id']})")
         notes: list[str] = []

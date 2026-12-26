@@ -35,9 +35,13 @@ export function KnowledgePage({ onAskAgent, onMutated }: Props) {
   const handleSearch = async () => {
     if (!query.trim()) return;
     setSearching(true);
+    setToast(null);
     try {
       const res = await api.knowledgeSearch(query.trim(), kindFilter);
-      setSearchHits(res.results || res.hits || []);
+      const hits = Array.isArray(res) ? res : res?.results || res?.hits || [];
+      setSearchHits(hits);
+    } catch (err: any) {
+      setToast({ ok: false, text: `检索失败: ${err?.message || String(err)}` });
     } finally {
       setSearching(false);
     }

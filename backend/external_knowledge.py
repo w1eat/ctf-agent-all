@@ -289,7 +289,16 @@ class ExternalKnowledge:
             return cls._publish_current(root, commit, source_url)
         finally:
             if building.exists():
-                shutil.rmtree(building)
+                def _win_rm_readonly(func, path_str, _exc):
+                    import stat as _stat
+
+                    try:
+                        Path(path_str).chmod(_stat.S_IWRITE | _stat.S_IREAD)
+                        func(path_str)
+                    except OSError:
+                        pass
+
+                shutil.rmtree(building, onexc=_win_rm_readonly)
 
     @staticmethod
     def _publish_current(root: Path, commit: str, source_url: str) -> dict:

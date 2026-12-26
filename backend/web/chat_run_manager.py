@@ -19,6 +19,7 @@ class BackgroundChatRun:
         self.thread_id = thread_id
         self.cancel_event = asyncio.Event()
         self.steer_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.steer_notify_event = asyncio.Event()
         self.approval_broker = approval_broker
         self.events: list[tuple[int, str, dict[str, Any]]] = []
         self.subscribers: set[asyncio.Queue[tuple[int, str, dict[str, Any]] | None]] = set()
@@ -39,6 +40,10 @@ class BackgroundChatRun:
             "pending_approval": None,
             "usage": None,
         }
+
+    def enqueue_steer(self, item: dict[str, Any]) -> None:
+        self.steer_queue.put_nowait(item)
+        self.steer_notify_event.set()
 
     def _apply_event(self, ev_name: str, ev_data: dict[str, Any]) -> None:
         snap = self.snapshot
@@ -123,7 +128,7 @@ class BackgroundChatRun:
                 yield (last_seq, "state_sync", snap)
                 if self.done:
                     for seq, ev_name, ev_data in self.events:
-                        if ev_name in {"assistant_message", "done"}:
+                        if ev_name in {"assistant_message", "error", "done"}:
                             yield (seq, ev_name, ev_data)
                     return
                 while True:
@@ -149,9 +154,19 @@ class BackgroundChatRun:
             for item in backlog:
                 last_seq = item[0]
                 yield item
-            if self.done:
-                return
+            # Drain any events enqueued while backlog was yielding (even if self.done flipped True!)
             while True:
+                if self.done:
+                    try:
+                        item = q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if item is None:
+                        break
+                    if item[0] > last_seq:
+                        last_seq = item[0]
+                        yield item
+                    continue
                 try:
                     item = await asyncio.wait_for(q.get(), timeout=keepalive_sec)
                 except TimeoutError:
@@ -191,7 +206,17 @@ class ChatRunManager:
         thread_id: str,
         stream_factory: Callable[[BackgroundChatRun], AsyncIterator[dict[str, Any]]],
     ) -> BackgroundChatRun:
-        broker = self.get_broker(thread_id)
+        # Cancel any previous active run on this thread and isolate its ApprovalBroker to prevent deadlocks
+        prev = self._runs.get(thread_id)
+        if prev and not prev.done:
+            prev.cancel_event.set()
+            prev.steer_notify_event.set()
+            prev.approval_broker.pending.clear()
+        broker = ApprovalBroker()
+        if thread_id in self._brokers:
+            # Preserve session-level "allow_tool" permissions without sharing an active lock
+            broker.approved_tools = set(self._brokers[thread_id].approved_tools)
+        self._brokers[thread_id] = broker
         run = BackgroundChatRun(thread_id=thread_id, approval_broker=broker)
         self._runs[thread_id] = run
 
@@ -200,7 +225,7 @@ class ChatRunManager:
                 async for item in stream_factory(run):
                     run.publish(item["event"], item["data"])
             except asyncio.CancelledError:
-                run.publish("error", {"message": "后台任务被服务关闭中断"})
+                run.publish("error", {"message": "后台任务被中断"})
             except Exception as exc:
                 run.publish("error", {"message": f"后台智能体运行异常: {exc}"})
             finally:
@@ -214,4 +239,24 @@ class ChatRunManager:
         if not run:
             return False
         run.cancel_event.set()
+        run.steer_notify_event.set()
+        return True
+
+    async def stop_and_discard_thread(self, thread_id: str, *, timeout: float = 2.0) -> bool:
+        """Stop any running task for a thread, await clean exit briefly, and release memory maps."""
+        run = self._runs.pop(thread_id, None)
+        self._brokers.pop(thread_id, None)
+        if not run or run.done:
+            return False
+        run.cancel_event.set()
+        run.steer_notify_event.set()
+        if run.task and not run.task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(run.task), timeout=timeout)
+            except BaseException:
+                run.task.cancel()
+                try:
+                    await asyncio.wait_for(run.task, timeout=0.5)
+                except BaseException:
+                    pass
         return True

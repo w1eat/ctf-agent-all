@@ -38,16 +38,6 @@ const EFFORT_ITEMS = [
   { id: 'max', label: 'Max', sub: '极限闭环' },
 ];
 
-const EXPERT_DOMAINS = [
-  { id: 'all', label: '全栈 CTF 队长' },
-  { id: 'pwn', label: '二进制 Pwn 漏洞利用专家' },
-  { id: 'web', label: 'Web 与云安全渗透专家' },
-  { id: 'reverse', label: '逆向与移动端 (IDA/JADX/Frida) 专家' },
-  { id: 'crypto', label: '密码学与格密码专家' },
-  { id: 'misc', label: '取证、流量与杂项专家' },
-  { id: 'ai_security', label: 'AI 安全与验证码对抗专家' },
-];
-
 const SECRET_ROWS: Array<{ key: string; label: string; placeholder: string }> = [
   { key: 'deepseek_api_key', label: 'DeepSeek API Key', placeholder: 'sk-...' },
   { key: 'openai_api_key', label: 'OpenAI API Key', placeholder: 'sk-...' },
@@ -77,12 +67,10 @@ export function SettingsPage({
   const [mcpDraft, setMcpDraft] = useState('');
   const [stepDraft, setStepDraft] = useState({
     max_steps_standard: 200,
-    max_steps_team_recon: 10,
-    max_steps_team_exploit: 200,
-    max_steps_team_verifier: 20,
-    max_steps_parallel: 12,
     max_steps_subagent: 40,
     auto_compact_threshold_pct: 72,
+    auto_escalate_stall_steps: 30,
+    auto_escalate_stall_seconds: 240,
   });
 
   // UI-managed Solver Env Config (replaces .env)
@@ -92,6 +80,7 @@ export function SettingsPage({
   const [newEnvKey, setNewEnvKey] = useState('');
   const [newEnvVal, setNewEnvVal] = useState('');
   const [envError, setEnvError] = useState('');
+  const [settingsError, setSettingsError] = useState('');
 
   const loadMems = () => api.listMemories().then(setMemories).catch(() => {});
   const loadEnvCfg = () =>
@@ -119,12 +108,10 @@ export function SettingsPage({
       setMcpDraft(settings.default_solver_mcp_config || '');
       setStepDraft({
         max_steps_standard: settings.max_steps_standard ?? 200,
-        max_steps_team_recon: settings.max_steps_team_recon ?? 10,
-        max_steps_team_exploit: settings.max_steps_team_exploit ?? 200,
-        max_steps_team_verifier: settings.max_steps_team_verifier ?? 20,
-        max_steps_parallel: settings.max_steps_parallel ?? 12,
         max_steps_subagent: settings.max_steps_subagent ?? 40,
         auto_compact_threshold_pct: settings.auto_compact_threshold_pct ?? 72,
+        auto_escalate_stall_steps: settings.auto_escalate_stall_steps ?? 30,
+        auto_escalate_stall_seconds: settings.auto_escalate_stall_seconds ?? 240,
       });
     }
   }, [
@@ -132,12 +119,10 @@ export function SettingsPage({
     settings?.default_models,
     settings?.default_solver_mcp_config,
     settings?.max_steps_standard,
-    settings?.max_steps_team_recon,
-    settings?.max_steps_team_exploit,
-    settings?.max_steps_team_verifier,
-    settings?.max_steps_parallel,
     settings?.max_steps_subagent,
     settings?.auto_compact_threshold_pct,
+    settings?.auto_escalate_stall_steps,
+    settings?.auto_escalate_stall_seconds,
   ]);
 
   if (!settings) return <div className="card">正在加载系统设置...</div>;
@@ -148,11 +133,16 @@ export function SettingsPage({
   };
 
   const patch = async (p: Record<string, any>) => {
-    await onPatchSettings(p);
-    showToast('已保存并实时生效');
+    setSettingsError('');
+    try {
+      await onPatchSettings(p);
+      showToast('已保存并实时生效');
+    } catch (err: any) {
+      setSettingsError(err?.message || String(err));
+    }
   };
 
-  const saveEnvPatch = async (extra: Record<string, any> = {}) => {
+  const saveEnvPatch = async (extra: Record<string, any> = {}): Promise<boolean> => {
     setEnvError('');
     const payload: Record<string, any> = { ...envForm, ...extra };
     delete payload.secrets;
@@ -166,8 +156,10 @@ export function SettingsPage({
       setEnvForm(res.config);
       setSecretInputs({});
       showToast('已保存并自动注入所有后续 Shell 与求解进程（无需编辑 .env）');
+      return true;
     } catch (err: any) {
       setEnvError(err?.message || String(err));
+      return false;
     }
   };
 
@@ -175,7 +167,7 @@ export function SettingsPage({
     { id: 'credentials', label: '模型凭据与平台（免 .env）', icon: KeyRound },
     { id: 'sandbox_budget', label: '沙箱 · 预算 · 并发', icon: Container },
     { id: 'reasoning', label: '大脑与思考深度', icon: Brain },
-    { id: 'mode', label: '专家 · Team · 并发', icon: Users },
+    { id: 'mode', label: '协作模式 · 自动升级', icon: Users },
     { id: 'solver', label: '默认求解与审批闸门', icon: Shield },
     { id: 'memory', label: '长期作战记忆库', icon: Database },
     { id: 'harness', label: '全局指令与偏好', icon: SlidersHorizontal },
@@ -411,9 +403,11 @@ export function SettingsPage({
                       const k = newEnvKey.trim();
                       const v = newEnvVal.trim();
                       if (!k || !v) return;
-                      await saveEnvPatch({ custom_env_upsert: { [k]: v } });
-                      setNewEnvKey('');
-                      setNewEnvVal('');
+                      const ok = await saveEnvPatch({ custom_env_upsert: { [k]: v } });
+                      if (ok) {
+                        setNewEnvKey('');
+                        setNewEnvVal('');
+                      }
                     }}
                   >
                     <Plus size={14} /> 添加 / 更新
@@ -576,6 +570,22 @@ export function SettingsPage({
                 />
               </div>
 
+              {envError && (
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    marginTop: 10,
+                    borderRadius: 8,
+                    background: 'rgba(244,63,94,0.12)',
+                    border: '1px solid rgba(244,63,94,0.35)',
+                    color: '#fda4af',
+                    fontSize: '0.8rem',
+                  }}
+                >
+                  {envError}
+                </div>
+              )}
+
               <div style={{ marginTop: 12 }}>
                 <button className="btn btn-primary" onClick={() => saveEnvPatch()}>
                   <Save size={14} /> 保存沙箱与预算配置
@@ -645,39 +655,48 @@ export function SettingsPage({
           {sub === 'mode' && (
             <div className="card">
               <div className="card-title">
-                <Users size={17} color="#38bdf8" /> 智能体协作模式
+                <Users size={17} color="#38bdf8" /> 智能体协作模式（聚焦 CTF 实战闭环）
               </div>
-              <div className="grid-2" style={{ marginBottom: 16 }}>
+              <p style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: 0, marginBottom: 14 }}>
+                围绕「CTCO 总协调器 ↔ Docker UnifiedSolver 蜂群」收敛为 3 个差异化实战模式；各题域技巧已改为自动按需加载 <code>load_ctf_skill</code>，环境巡检已改为 0 Token 一键体检 <code>/doctor</code>。
+              </p>
+              <div className="grid-3" style={{ marginBottom: 18 }}>
                 {[
-                  { id: 'standard', title: '标准 ReAct 模式', desc: '单指挥官高效自主调工具，适合日常巡检、单题分析与快速启动。' },
-                  { id: 'expert', title: '专家 Pro 模式', desc: '按选定的 CTF 专项方向强化漏洞利用与逆向分析视角。' },
-                  { id: 'team', title: 'Team 三角色流水线', desc: '🔎 侦察分析官 → ⚔️ 求解编排专家 → ✅ 复验题解总编 接力闭环。' },
-                  { id: 'parallel', title: '3 路并发巡检（只读）', desc: '题库/接口 + 离线知识库 + MCP/日志 三路并行快速体检并汇总（适合全局巡检，不做题）。' },
-                ].map((m) => (
-                  <button
-                    key={m.id}
-                    className={`mode-card ${settings.agent_mode === m.id ? 'active' : ''}`}
-                    onClick={() => patch({ agent_mode: m.id })}
-                  >
-                    <strong>{m.title}</strong>
-                    <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 4, textAlign: 'left' }}>
-                      {m.desc}
-                    </div>
-                  </button>
-                ))}
-              </div>
-
-              <div style={{ marginBottom: 18 }}>
-                <label className="field-label">专家方向（专家模式生效）</label>
-                <select
-                  className="select"
-                  value={settings.expert_domain}
-                  onChange={(e) => patch({ expert_domain: e.target.value })}
-                >
-                  {EXPERT_DOMAINS.map((d) => (
-                    <option key={d.id} value={d.id}>{d.label}</option>
-                  ))}
-                </select>
+                  {
+                    id: 'auto',
+                    title: '🧭 自主指挥官模式（默认主战）',
+                    desc: '总协调器统筹整场：多题并发派发 Docker Solver、实时接收卡点/跑偏预警并用 guide_solve_job 中途纠偏；若某题长时未解，自动触发【规划审阅 + 难题多路攻坚】升级闭环。',
+                  },
+                  {
+                    id: 'swarm_race',
+                    title: '⚡ 难题多路攻坚模式（Swarm Race）',
+                    desc: '针对单道硬骨头题，先快速做规划审阅梳理 2~3 条差异化攻击面，再同时派发多模型/多路 Solver 并发竞速，首家验证 Flag 立即止损释放资源。',
+                  },
+                  {
+                    id: 'plan',
+                    title: '📋 规划审阅模式（Plan & Review）',
+                    desc: '严格只读：仅做题面侦察、查离线知识库与日志复盘，输出结构化攻击面与攻坚计划，不启动攻击、不改文件、不交 Flag，待你拍板后再切回实战。',
+                  },
+                ].map((m) => {
+                  const curMode =
+                    settings.agent_mode === 'swarm_race' || settings.agent_mode === 'parallel'
+                      ? 'swarm_race'
+                      : settings.agent_mode === 'plan'
+                        ? 'plan'
+                        : 'auto';
+                  return (
+                    <button
+                      key={m.id}
+                      className={`mode-card ${curMode === m.id ? 'active' : ''}`}
+                      onClick={() => patch({ agent_mode: m.id })}
+                    >
+                      <strong>{m.title}</strong>
+                      <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: 6, textAlign: 'left', lineHeight: 1.45 }}>
+                        {m.desc}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
 
               <div
@@ -687,15 +706,57 @@ export function SettingsPage({
                 }}
               >
                 <div className="card-title" style={{ marginBottom: 6 }}>
-                  <SlidersHorizontal size={15} color="#38bdf8" /> 步数上限与自动上下文压缩配置（Step Budget）
+                  <SlidersHorizontal size={15} color="#38bdf8" /> 自动升级阈值、步数上限与上下文压缩（Step Budget）
                 </div>
                 <p style={{ fontSize: '0.79rem', color: '#94a3b8', marginTop: 0, marginBottom: 12 }}>
-                  精细控制各模式、Team 分角色与子 Agent 的最大推理/工具步数（触顶时会自动生成总结交接简报），以及单轮长跑触发自动上下文折叠的窗口百分比。
+                  自主指挥官模式下，单个 Solver 达到下方长时未解阈值时会自动向协调器推送升级预警，触发【规划审阅 + 难题多路攻坚】。
                 </p>
+
+                {settingsError && (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      marginBottom: 10,
+                      borderRadius: 8,
+                      background: 'rgba(244,63,94,0.12)',
+                      border: '1px solid rgba(244,63,94,0.35)',
+                      color: '#fda4af',
+                      fontSize: '0.8rem',
+                    }}
+                  >
+                    {settingsError}
+                  </div>
+                )}
 
                 <div className="grid-3" style={{ marginBottom: 12 }}>
                   <div>
-                    <label className="field-label">标准 / 专家模式最大步数</label>
+                    <label className="field-label">长时未解自动升级 · 步数阈值</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={8}
+                      max={200}
+                      value={stepDraft.auto_escalate_stall_steps}
+                      onChange={(e) =>
+                        setStepDraft((s) => ({ ...s, auto_escalate_stall_steps: Number(e.target.value) || 30 }))
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">长时未解自动升级 · 耗时阈值 (秒)</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={30}
+                      max={3600}
+                      value={stepDraft.auto_escalate_stall_seconds}
+                      onChange={(e) =>
+                        setStepDraft((s) => ({ ...s, auto_escalate_stall_seconds: Number(e.target.value) || 240 }))
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">协调器单轮最大步数</label>
                     <input
                       className="input"
                       type="number"
@@ -704,58 +765,6 @@ export function SettingsPage({
                       value={stepDraft.max_steps_standard}
                       onChange={(e) =>
                         setStepDraft((s) => ({ ...s, max_steps_standard: Number(e.target.value) || 200 }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label">Team · 侦察官最大步数</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min={2}
-                      max={100}
-                      value={stepDraft.max_steps_team_recon}
-                      onChange={(e) =>
-                        setStepDraft((s) => ({ ...s, max_steps_team_recon: Number(e.target.value) || 10 }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label">Team · 求解调度专家最大步数</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min={5}
-                      max={1000}
-                      value={stepDraft.max_steps_team_exploit}
-                      onChange={(e) =>
-                        setStepDraft((s) => ({ ...s, max_steps_team_exploit: Number(e.target.value) || 200 }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label">Team · 复验总编最大步数</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min={2}
-                      max={100}
-                      value={stepDraft.max_steps_team_verifier}
-                      onChange={(e) =>
-                        setStepDraft((s) => ({ ...s, max_steps_team_verifier: Number(e.target.value) || 20 }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label">并发 3 路巡检单路步数</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min={2}
-                      max={100}
-                      value={stepDraft.max_steps_parallel}
-                      onChange={(e) =>
-                        setStepDraft((s) => ({ ...s, max_steps_parallel: Number(e.target.value) || 12 }))
                       }
                     />
                   </div>
@@ -772,11 +781,8 @@ export function SettingsPage({
                       }
                     />
                   </div>
-                </div>
-
-                <div className="row-flex" style={{ justifyContent: 'space-between', alignItems: 'flex-end', gap: 12 }}>
-                  <div style={{ width: 280 }}>
-                    <label className="field-label">单轮中途自动折叠上下文阈值 (%)</label>
+                  <div>
+                    <label className="field-label">自动折叠上下文阈值 (%)</label>
                     <input
                       className="input"
                       type="number"
@@ -791,8 +797,11 @@ export function SettingsPage({
                       }
                     />
                   </div>
+                </div>
+
+                <div className="row-flex" style={{ justifyContent: 'flex-end' }}>
                   <button className="btn btn-primary" onClick={() => patch(stepDraft)}>
-                    <Save size={14} /> 保存步数与压缩配置
+                    <Save size={14} /> 保存协作与步数配置
                   </button>
                 </div>
               </div>

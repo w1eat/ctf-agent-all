@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -153,9 +154,37 @@ def is_loopback_url(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
 
 
+def _new_call_id() -> str:
+    return f"call_{uuid.uuid4().hex[:10]}"
+
+
+def _sanitize_gemini_schema(schema: Any) -> Any:
+    """Convert JSON Schema to Gemini OpenAPI 3.0 Schema subset (strip additionalProperties/$schema/default)."""
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in {"additionalProperties", "$schema", "default", "title", "examples"}:
+            continue
+        if k == "properties" and isinstance(v, dict):
+            cleaned_props = {pk: _sanitize_gemini_schema(pv) for pk, pv in v.items()}
+            if cleaned_props:
+                out["properties"] = cleaned_props
+        elif k == "items":
+            out["items"] = _sanitize_gemini_schema(v)
+        elif k in {"anyOf", "oneOf", "allOf"} and isinstance(v, list):
+            out[k] = [_sanitize_gemini_schema(x) for x in v]
+        else:
+            out[k] = v
+    if out.get("type") == "object" and not out.get("properties"):
+        out.pop("required", None)
+    return out
+
+
 def get_context_window(model: str, is_local: bool = False) -> int:
     low = model.lower()
-    for k, win in MODEL_CONTEXT_WINDOWS.items():
+    # Match longest keys first so gpt-5.4-mini / gpt-4o-mini beat gpt-5.4 / gpt-4o
+    for k, win in sorted(MODEL_CONTEXT_WINDOWS.items(), key=lambda kv: len(kv[0]), reverse=True):
         if k in low:
             return win
     return 32768 if is_local else 128000
@@ -167,19 +196,26 @@ def estimate_cost_usd(
     completion_tokens: int,
     is_local: bool = False,
     cached_prompt_tokens: int = 0,
+    cache_write_tokens: int = 0,
 ) -> float:
     if is_local:
         return 0.0
     low = model.lower()
     in_price, out_price = 0.50, 1.50
-    for k, (ip, op) in MODEL_PRICING_PER_1M.items():
+    for k, (ip, op) in sorted(MODEL_PRICING_PER_1M.items(), key=lambda kv: len(kv[0]), reverse=True):
         if k in low:
             in_price, out_price = ip, op
             break
     cached = max(0, min(int(cached_prompt_tokens), int(prompt_tokens)))
-    uncached = max(0, int(prompt_tokens) - cached)
-    cache_discount = 0.1 if "deepseek" in low else 0.5
-    in_cost = (uncached * in_price + cached * in_price * cache_discount) / 1_000_000.0
+    written = max(0, min(int(cache_write_tokens), max(0, int(prompt_tokens) - cached)))
+    uncached = max(0, int(prompt_tokens) - cached - written)
+    cache_discount = 0.1 if ("deepseek" in low or "claude" in low) else 0.5
+    write_mult = 1.25 if "claude" in low else 1.0
+    in_cost = (
+        uncached * in_price
+        + cached * in_price * cache_discount
+        + written * in_price * write_mult
+    ) / 1_000_000.0
     out_cost = (completion_tokens * out_price) / 1_000_000.0
     return round(in_cost + out_cost, 6)
 
@@ -384,9 +420,24 @@ def load_brain_config(store: WebUIStore) -> BrainConfig:
 def save_brain_config(store: WebUIStore, payload: dict[str, Any]) -> BrainConfig:
     current = load_brain_config(store)
     merged = current.model_dump()
+    new_provider = str(payload.get("provider") or merged.get("provider") or "")
+    new_base = str(payload.get("base_url") or merged.get("base_url") or "")
+    provider_changed = (
+        new_provider != current.provider
+        or new_base.rstrip("/") != current.base_url.rstrip("/")
+    )
+    explicit_key = payload.get("api_key")
+    has_explicit_key = (
+        explicit_key is not None
+        and str(explicit_key).strip() != ""
+        and "••••" not in str(explicit_key)
+    )
+    if provider_changed and not has_explicit_key:
+        # Never leak the previous provider's saved key onto a newly selected provider/endpoint
+        merged["api_key"] = ""
     for k, v in payload.items():
         if k == "api_key":
-            if v is not None and str(v).strip() != "":
+            if has_explicit_key:
                 merged["api_key"] = str(v).strip()
         elif k == "clear_api_key" and v:
             merged["api_key"] = ""
@@ -483,7 +534,8 @@ class LLMBrainClient:
         content_str: str,
         think_str: str,
     ) -> dict[str, Any]:
-        pt = int(raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens") or 0)
+        is_anthropic_usage = "input_tokens" in raw_usage and "prompt_tokens" not in raw_usage
+        raw_in = int(raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens") or 0)
         ct = int(raw_usage.get("completion_tokens") or raw_usage.get("output_tokens") or 0)
         details = raw_usage.get("prompt_tokens_details")
         cached_pt = int(
@@ -492,6 +544,9 @@ class LLMBrainClient:
             or (details.get("cached_tokens") if isinstance(details, dict) else 0)
             or 0
         )
+        cache_write_pt = int(raw_usage.get("cache_creation_input_tokens") or 0)
+        # Anthropic's `input_tokens` excludes cache_read and cache_creation tokens; sum for true context size
+        pt = (raw_in + cached_pt + cache_write_pt) if is_anthropic_usage else raw_in
         if pt == 0:
             pt = estimate_text_tokens(system_prompt) + sum(
                 estimate_text_tokens(str(m.get("content") or "")) for m in messages
@@ -500,17 +555,22 @@ class LLMBrainClient:
             ct = estimate_text_tokens(content_str) + estimate_text_tokens(think_str)
         tot = int(raw_usage.get("total_tokens") or (pt + ct))
         local = self.config.is_local_endpoint()
-        cache_write_pt = int(raw_usage.get("cache_creation_input_tokens") or 0)
+        hit_pct = round(min(100.0, (cached_pt / max(pt, 1)) * 100.0), 1) if pt > 0 else 0.0
         return {
             "prompt_tokens": pt,
-            "cached_prompt_tokens": cached_pt,
+            "cached_prompt_tokens": min(cached_pt, pt),
             "cache_write_tokens": cache_write_pt,
-            "cache_hit_pct": round((cached_pt / max(pt, 1)) * 100.0, 1) if pt > 0 else 0.0,
+            "cache_hit_pct": hit_pct,
             "completion_tokens": ct,
-            "total_tokens": tot,
+            "total_tokens": max(tot, pt + ct),
             "context_window": get_context_window(self.config.model, local),
             "estimated_cost_usd": estimate_cost_usd(
-                self.config.model, pt, ct, local, cached_prompt_tokens=cached_pt
+                self.config.model,
+                pt,
+                ct,
+                local,
+                cached_prompt_tokens=min(cached_pt, pt),
+                cache_write_tokens=cache_write_pt,
             ),
         }
 
@@ -595,17 +655,21 @@ class LLMBrainClient:
         want_stream = on_delta is not None
 
         def _build_body(include_images: bool, stream_mode: bool) -> dict[str, Any]:
+            uses_completion_tokens = any(
+                low_model.startswith(p) for p in ("o1", "o3", "o4", "gpt-5")
+            )
             b: dict[str, Any] = {
                 "model": self.config.model,
                 "messages": _build_msgs(include_images),
-                "max_tokens": self.config.max_tokens,
             }
+            if uses_completion_tokens:
+                b["max_completion_tokens"] = self.config.max_tokens
+            else:
+                b["max_tokens"] = self.config.max_tokens
             if stream_mode:
                 b["stream"] = True
                 b["stream_options"] = {"include_usage": True}
-            if "deepseek-reasoner" not in low_model and not any(
-                low_model.startswith(p) for p in ("o1", "o3", "o4")
-            ):
+            if "deepseek-reasoner" not in low_model and not uses_completion_tokens:
                 b["temperature"] = self.config.temperature
             if tools:
                 b["tools"] = [
@@ -631,10 +695,13 @@ class LLMBrainClient:
                     async with client.stream("POST", url, headers=headers, json=body) as sresp:
                         if sresp.status_code == 400:
                             await sresp.aread()
-                            if has_images:
-                                vision_dropped = True
-                            body = _build_body(include_images=False, stream_mode=False)
+                            # First retry non-streaming WITH images (many relays reject stream_options, not images)
+                            body = _build_body(include_images=has_images, stream_mode=False)
                             resp = await client.post(url, headers=headers, json=body)
+                            if resp.status_code == 400 and has_images:
+                                vision_dropped = True
+                                body = _build_body(include_images=False, stream_mode=False)
+                                resp = await client.post(url, headers=headers, json=body)
                         elif sresp.status_code >= 400:
                             err_txt = (await sresp.aread()).decode("utf-8", errors="replace")
                             return LLMResponse(
@@ -649,6 +716,7 @@ class LLMBrainClient:
                                 tc_acc: dict[int, dict[str, str]] = {}
                                 finish_reason = "stop"
                                 usage_obj: dict[str, Any] = {}
+                                stream_error = ""
                                 async for line in sresp.aiter_lines():
                                     if not line or not line.startswith("data:"):
                                         continue
@@ -659,6 +727,14 @@ class LLMBrainClient:
                                         chunk = json.loads(payload)
                                     except json.JSONDecodeError:
                                         continue
+                                    if isinstance(chunk, dict) and chunk.get("error"):
+                                        err_obj = chunk["error"]
+                                        stream_error = (
+                                            str(err_obj.get("message") or err_obj)
+                                            if isinstance(err_obj, dict)
+                                            else str(err_obj)
+                                        )
+                                        break
                                     if chunk.get("usage"):
                                         usage_obj = chunk["usage"]
                                     choices = chunk.get("choices") or []
@@ -679,18 +755,30 @@ class LLMBrainClient:
                                         if on_delta:
                                             await on_delta("content_delta", ct_delta)
                                     for tc in delta.get("tool_calls") or []:
-                                        idx = int(tc.get("index", 0))
+                                        raw_idx = tc.get("index")
+                                        tc_id = str(tc.get("id") or "")
+                                        if raw_idx is None:
+                                            idx = len(tc_acc) if tc_id else max(0, len(tc_acc) - 1)
+                                        else:
+                                            idx = int(raw_idx)
+                                            if tc_id and idx in tc_acc and tc_acc[idx]["id"] and tc_acc[idx]["id"] != tc_id:
+                                                idx = max(tc_acc.keys()) + 1
                                         slot = tc_acc.setdefault(
                                             idx, {"id": "", "name": "", "arguments": ""}
                                         )
-                                        if tc.get("id"):
-                                            slot["id"] = str(tc["id"])
+                                        if tc_id:
+                                            slot["id"] = tc_id
                                         fn = tc.get("function") or {}
                                         if fn.get("name"):
                                             slot["name"] += str(fn["name"])
                                         if fn.get("arguments"):
                                             slot["arguments"] += str(fn["arguments"])
 
+                                if stream_error:
+                                    return LLMResponse(
+                                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                                        raw_error=f"LLM 流式接口错误: {stream_error[:360]}",
+                                    )
                                 raw_content = "".join(content_chunks)
                                 thinking = "".join(think_chunks)
                                 clean_content, tag_think = _extract_think_tags(raw_content)
@@ -698,7 +786,7 @@ class LLMBrainClient:
                                     thinking = tag_think
                                 tcalls = [
                                     LLMToolCall(
-                                        id=slot["id"] or f"call_{idx}",
+                                        id=slot["id"] or _new_call_id(),
                                         name=slot["name"],
                                         arguments=_safe_json_loads(slot["arguments"]),
                                     )
@@ -747,11 +835,11 @@ class LLMBrainClient:
                     await on_delta("content_delta", clean_content)
             tcalls = [
                 LLMToolCall(
-                    id=str(tc.get("id") or f"call_{idx}"),
+                    id=str(tc.get("id") or _new_call_id()),
                     name=str((tc.get("function") or {}).get("name") or ""),
                     arguments=_safe_json_loads((tc.get("function") or {}).get("arguments")),
                 )
-                for idx, tc in enumerate(msg.get("tool_calls") or [])
+                for tc in msg.get("tool_calls") or []
                 if (tc.get("function") or {}).get("name")
             ]
             return LLMResponse(
@@ -844,8 +932,15 @@ class LLMBrainClient:
                         prev_c.append({"type": "text", "text": text_str})
                     else:
                         ant_msgs[-1]["content"] = f"{prev_c}\n\n{text_str}".strip()
+                elif role == "assistant" and ant_msgs and ant_msgs[-1]["role"] == "assistant":
+                    prev_c = ant_msgs[-1]["content"]
+                    if isinstance(prev_c, list):
+                        if text_str:
+                            prev_c.append({"type": "text", "text": text_str})
+                    else:
+                        ant_msgs[-1]["content"] = f"{prev_c}\n\n{text_str}".strip() or "(continue)"
                 else:
-                    ant_msgs.append({"role": role, "content": text_str})
+                    ant_msgs.append({"role": role, "content": text_str or ("(continue)" if role == "assistant" else "")})
 
         # Explicit Anthropic Prompt Caching breakpoints (system + trailing tool + historical checkpoint)
         if len(ant_msgs) >= 2:
@@ -905,7 +1000,7 @@ class LLMBrainClient:
                 elif btype == "tool_use":
                     tcalls.append(
                         LLMToolCall(
-                            id=str(blk.get("id") or "call_0"),
+                            id=str(blk.get("id") or _new_call_id()),
                             name=str(blk.get("name") or ""),
                             arguments=blk.get("input") or {},
                         )
@@ -944,7 +1039,10 @@ class LLMBrainClient:
         t0 = time.perf_counter()
         base = self.config.base_url.rstrip("/")
         key = self.config.resolved_api_key()
-        url = f"{base}/models/{self.config.model}:generateContent?key={key}"
+        url = f"{base}/models/{self.config.model}:generateContent"
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["x-goog-api-key"] = key
 
         contents: list[dict[str, Any]] = []
 
@@ -1003,7 +1101,7 @@ class LLMBrainClient:
                         {
                             "name": t["name"],
                             "description": t["description"],
-                            "parameters": t["parameters"],
+                            "parameters": _sanitize_gemini_schema(t["parameters"]),
                         }
                         for t in tools
                     ]
@@ -1011,7 +1109,7 @@ class LLMBrainClient:
             ]
         try:
             async with self._client() as client:
-                resp = await client.post(url, json=body)
+                resp = await client.post(url, headers=headers, json=body)
             elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
             if resp.status_code >= 400:
                 return LLMResponse(
@@ -1022,34 +1120,43 @@ class LLMBrainClient:
             cand = (data.get("candidates") or [{}])[0]
             parts_out = (cand.get("content") or {}).get("parts") or []
             texts: list[str] = []
+            thinks: list[str] = []
             tcalls: list[LLMToolCall] = []
-            for idx, p in enumerate(parts_out):
+            for p in parts_out:
                 if "text" in p:
-                    texts.append(str(p["text"]))
+                    if p.get("thought"):
+                        thinks.append(str(p["text"]))
+                    else:
+                        texts.append(str(p["text"]))
                 elif "functionCall" in p:
                     fc = p["functionCall"]
                     tcalls.append(
                         LLMToolCall(
-                            id=f"call_{idx}",
+                            id=_new_call_id(),
                             name=str(fc.get("name") or ""),
                             arguments=fc.get("args") or {},
                         )
                     )
             content_out = "\n".join(texts).strip()
-            if on_delta and content_out:
-                await on_delta("content_delta", content_out)
+            think_out = "\n".join(thinks).strip()
+            if on_delta:
+                if think_out:
+                    await on_delta("thinking_delta", think_out)
+                if content_out:
+                    await on_delta("content_delta", content_out)
             um = data.get("usageMetadata") or {}
             raw_u = {
                 "prompt_tokens": int(um.get("promptTokenCount") or 0),
                 "completion_tokens": int(um.get("candidatesTokenCount") or 0),
                 "total_tokens": int(um.get("totalTokenCount") or 0),
+                "prompt_cache_hit_tokens": int(um.get("cachedContentTokenCount") or 0),
             }
             return LLMResponse(
                 content=content_out,
-                thinking="",
+                thinking=think_out,
                 tool_calls=tcalls,
                 finish_reason=str(cand.get("finishReason") or "STOP"),
-                usage=self._finalize_usage(raw_u, system_prompt, messages, content_out, ""),
+                usage=self._finalize_usage(raw_u, system_prompt, messages, content_out, think_out),
                 latency_ms=elapsed,
             )
         except Exception as exc:

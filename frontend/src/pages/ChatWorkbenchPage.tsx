@@ -37,6 +37,7 @@ import {
 } from '../components/AgentInspectorDrawer';
 
 interface Props {
+  isVisible?: boolean;
   threadId: string | null;
   brainConfig: any;
   settings: any;
@@ -69,14 +70,13 @@ const ROLE_BADGE_MAP: Record<string, { label: string; cls: string }> = {
 };
 
 const SLASH_COMMANDS = [
-  { cmd: '/plan', desc: '切换「先规划再执行」Plan Mode（支持 /plan + 任务直接开跑）', badge: 'Harness' },
-  { cmd: '/team', desc: '切换为 侦察官 → 求解编排 → 复验总编 Team 三角色协同', badge: 'Team' },
-  { cmd: '/parallel', desc: '切换为 3 路并发子代理联合巡检模式', badge: '并发' },
-  { cmd: '/expert', desc: '切换为 CTF 专项领域专家模式', badge: '专家' },
-  { cmd: '/standard', desc: '切换为标准 ReAct 协调模式', badge: '模式' },
+  { cmd: '/auto', desc: '切换为「自主指挥官模式」（长时未解自动升级规划审阅+多路攻坚）', badge: '主战' },
+  { cmd: '/swarm', desc: '切换为「难题多路攻坚模式」（多模型 Swarm Race 并发解题）', badge: '多路' },
+  { cmd: '/plan', desc: '切换为「规划审阅模式」（只读侦察、知识检索与计划审阅，不执行攻击）', badge: '规划' },
+  { cmd: '/doctor', desc: '0 Token 一键本机环境体检（大脑 / Docker / 题库 / 知识库 / MCP）', badge: '0 Token' },
   { cmd: '/compact', desc: '调用大脑压缩本会话上下文，释放 Token 窗口', badge: '压缩' },
   { cmd: '/agents', desc: '打开 CTCO Agent 中心（创建/管理自定义协调器与专项 Agent）', badge: 'CTCO' },
-  { cmd: '/jobs', desc: '打开右侧实时求解日志流与 Coordinator 指令注入面板', badge: '求解流' },
+  { cmd: '/jobs', desc: '打开右侧实时求解日志流与 Solver 实时纠偏指导面板', badge: '求解流' },
   { cmd: '/review', desc: '打开右侧操作轨迹与人工审查面板', badge: '审查' },
   { cmd: '/challenges', desc: '跳转到本地题目包与中文题解库页面', badge: '题库' },
   { cmd: '/knowledge', desc: '跳转到离线知识库与 Inbox 草稿审阅页面', badge: '知识库' },
@@ -354,24 +354,50 @@ function StepNoteBlock({ note }: { note: any }) {
 
 function InterleavedToolStream({ tools, notes }: { tools: any[]; notes: any[] }) {
   if (tools.length === 0 && notes.length === 0) return null;
-  const toolIds = new Set(tools.map((t) => t.call_id).filter(Boolean));
-  const byCallId = new Map<string, any[]>();
+  const byIndex = new Map<number, any[]>();
   const trailingNotes: any[] = [];
   for (const n of notes) {
-    if (n?.before_call_id && toolIds.has(n.before_call_id)) {
-      const list = byCallId.get(n.before_call_id) || [];
-      list.push(n);
-      byCallId.set(n.before_call_id, list);
-    } else {
-      trailingNotes.push(n);
+    if (n?.before_call_id) {
+      // Match first tool card with this call_id (and same role/step when duplicates exist) to avoid N² duplication
+      let idx = tools.findIndex(
+        (t) =>
+          t.call_id === n.before_call_id &&
+          (n.step == null || t.step == null || t.step === n.step) &&
+          (!n.agent_role || !t.agent_role || t.agent_role === n.agent_role),
+      );
+      if (idx < 0) {
+        idx = tools.findIndex((t) => t.call_id === n.before_call_id);
+      }
+      if (idx >= 0) {
+        const list = byIndex.get(idx) || [];
+        list.push(n);
+        byIndex.set(idx, list);
+        continue;
+      }
     }
+    if (typeof n?.step === 'number' && tools.length > 0) {
+      // Anchor unlinked notes chronologically by (agent_role, step) instead of piling at bottom
+      const anchorIdx = tools.findIndex(
+        (t) =>
+          typeof t?.step === 'number' &&
+          t.step >= n.step &&
+          (!n.agent_role || !t.agent_role || t.agent_role === n.agent_role),
+      );
+      if (anchorIdx >= 0) {
+        const list = byIndex.get(anchorIdx) || [];
+        list.push(n);
+        byIndex.set(anchorIdx, list);
+        continue;
+      }
+    }
+    trailingNotes.push(n);
   }
   return (
     <div className="tool-list">
       {tools.map((ev: any, idx: number) => {
-        const preNotes = ev.call_id ? byCallId.get(ev.call_id) || [] : [];
+        const preNotes = byIndex.get(idx) || [];
         return (
-          <div key={ev.call_id || idx}>
+          <div key={`${ev.call_id || 'tool'}_${idx}`}>
             {preNotes.map((n: any, ni: number) => (
               <StepNoteBlock key={n.id || `pn-${idx}-${ni}`} note={n} />
             ))}
@@ -438,11 +464,15 @@ function ApprovalCard({
 }) {
   const [denyReason, setDenyReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState('');
 
   const run = async (decision: 'allow_once' | 'allow_tool' | 'deny') => {
     setBusy(true);
+    setErrMsg('');
     try {
       await onDecide(decision, denyReason.trim());
+    } catch (err: any) {
+      setErrMsg(err?.message || String(err));
     } finally {
       setBusy(false);
     }
@@ -465,6 +495,9 @@ function ApprovalCard({
         value={denyReason}
         onChange={(e) => setDenyReason(e.target.value)}
       />
+      {errMsg && (
+        <div style={{ fontSize: '0.76rem', color: '#fda4af', marginBottom: 8 }}>⚠️ {errMsg}</div>
+      )}
       <div className="row-flex" style={{ gap: 8 }}>
         <button className="btn btn-primary" disabled={busy} onClick={() => run('allow_once')}>
           <Check size={14} /> 允许本次
@@ -510,6 +543,7 @@ const EMPTY_STREAM: ThreadStreamState = {
 };
 
 export function ChatWorkbenchPage({
+  isVisible = true,
   threadId,
   brainConfig,
   settings,
@@ -540,13 +574,22 @@ export function ChatWorkbenchPage({
   const [streamsByThread, setStreamsByThread] = useState<Record<string, ThreadStreamState>>({});
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<'jobs' | 'board' | 'timeline' | 'review' | 'export'>('timeline');
+  const [inspectorTabNonce, setInspectorTabNonce] = useState(0);
   const [boardRefreshKey, setBoardRefreshKey] = useState(0);
+  const [doctorReport, setDoctorReport] = useState<any | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [popupIdx, setPopupIdx] = useState(0);
 
+  const openInspectorTab = (t: 'jobs' | 'board' | 'timeline' | 'review' | 'export') => {
+    setInspectorTab(t);
+    setInspectorTabNonce((n) => n + 1);
+    setInspectorOpen(true);
+  };
+
   const abortMapRef = useRef<Record<string, AbortController>>({});
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const currentThreadRef = useRef<string | null>(threadId);
   currentThreadRef.current = threadId;
@@ -597,8 +640,13 @@ export function ChatWorkbenchPage({
     const lastIsCompaction = Boolean(
       lastMsg && (lastMsg.role === 'system_summary' || lastMsg.metadata?.is_compaction),
     );
-    if (streaming && activeStream?.usage) return activeStream.usage;
-    if (!lastIsCompaction && activeStream?.usage) return activeStream.usage;
+    const hasValidLiveUsage = Boolean(
+      activeStream?.usage &&
+        (Number(activeStream.usage.latest_context_tokens || 0) > 0 ||
+          Number(activeStream.usage.total_tokens || 0) > 0),
+    );
+    if (streaming && hasValidLiveUsage) return activeStream!.usage;
+    if (!lastIsCompaction && hasValidLiveUsage) return activeStream!.usage;
 
     // Locate the most recent /compact checkpoint so pre-compaction usage is never reused
     let compactIdx = -1;
@@ -776,17 +824,24 @@ export function ChatWorkbenchPage({
         setInspectorOpen(true);
       }
     } else if (ev === 'tool_end') {
-      updateStream(boundTid, (s) => ({
-        ...s,
-        tools: s.tools.map((item) =>
-          item.call_id === data.call_id ? { ...data, running: false } : item,
-        ),
-      }));
+      updateStream(boundTid, (s) => {
+        let matchedIdx = -1;
+        for (let i = s.tools.length - 1; i >= 0; i--) {
+          if (s.tools[i].call_id === data.call_id) {
+            matchedIdx = i;
+            break;
+          }
+        }
+        const nextTools =
+          matchedIdx >= 0
+            ? s.tools.map((item, i) => (i === matchedIdx ? { ...data, running: false } : item))
+            : [...s.tools, { ...data, running: false }];
+        return { ...s, tools: nextTools };
+      });
       if (data.name === 'start_solve_job' && data.ok) {
         onRefreshJobs();
         if (currentThreadRef.current === boundTid) {
-          setInspectorTab('jobs');
-          setInspectorOpen(true);
+          openInspectorTab('jobs');
         }
       }
       if (['create_local_challenge', 'approve_knowledge_draft', 'backfill_writeups'].includes(data.name)) {
@@ -794,63 +849,119 @@ export function ChatWorkbenchPage({
       }
     } else if (ev === 'board_updated') {
       setBoardRefreshKey((k) => k + 1);
+    } else if (ev === 'error') {
+      const msg = String(data?.message || '后台执行出现异常');
+      updateStream(boundTid, (s) => ({
+        ...s,
+        streaming: false,
+        status: '',
+        pendingApproval: null,
+      }));
+      if (currentThreadRef.current === boundTid) {
+        showToast(`❌ ${msg.slice(0, 120)}`);
+      }
+      onThreadMutated();
     } else if (ev === 'assistant_message') {
       if (currentThreadRef.current === boundTid) {
         setMessages((prev) => (prev.some((m) => m.id === data.id) ? prev : [...prev, data]));
       }
-      updateStream(boundTid, (s) => ({ ...EMPTY_STREAM, usage: data?.metadata?.usage || s.usage }));
+      const nextUsage =
+        data?.metadata?.usage &&
+        (Number(data.metadata.usage.latest_context_tokens || 0) > 0 ||
+          Number(data.metadata.usage.total_tokens || 0) > 0)
+          ? data.metadata.usage
+          : null;
+      updateStream(boundTid, (s) => ({ ...EMPTY_STREAM, usage: nextUsage || s.usage }));
     } else if (ev === 'done' || ev === 'idle') {
       updateStream(boundTid, (s) => ({ ...s, streaming: false, status: '', pendingApproval: null }));
       onThreadMutated();
     }
   };
 
+  // Abort detached SSE streams for non-active threads so we NEVER exhaust browser HTTP/1.1 6-connection pool!
+  // Backend runs remain alive detached in ChatRunManager and seamlessly re-attach via GET /stream when selected.
+  const detachOtherStreams = (keepTid: string | null) => {
+    for (const [tid, ctrl] of Object.entries(abortMapRef.current)) {
+      if (tid !== keepTid) {
+        ctrl.abort();
+        delete abortMapRef.current[tid];
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      for (const ctrl of Object.values(abortMapRef.current)) {
+        ctrl.abort();
+      }
+      abortMapRef.current = {};
+    };
+  }, []);
+
   const attachToBackgroundRun = async (tid: string) => {
     if (abortMapRef.current[tid]) return;
+    detachOtherStreams(tid);
     const ctrl = new AbortController();
     abortMapRef.current[tid] = ctrl;
     try {
       await attachChatStream(tid, (ev, data) => applyStreamEvent(tid, ev, data), ctrl.signal);
     } catch {
-      // ignore transient abort
+      // ignore abort on thread switch
     } finally {
-      delete abortMapRef.current[tid];
-      if (currentThreadRef.current === tid) {
+      const wasAborted = ctrl.signal.aborted;
+      if (abortMapRef.current[tid] === ctrl) {
+        delete abortMapRef.current[tid];
+      }
+      if (!wasAborted) {
         api
           .getChatThread(tid)
           .then((res) => {
-            if (currentThreadRef.current !== tid) return;
-            setMessages(res.messages || []);
+            if (currentThreadRef.current === tid) {
+              setMessages(res.messages || []);
+            }
             if (res.active_run?.running) {
-              setTimeout(() => attachToBackgroundRun(tid), 600);
+              if (currentThreadRef.current === tid) {
+                setTimeout(() => attachToBackgroundRun(tid), 600);
+              }
             } else {
               updateStream(tid, (s) => ({ ...s, streaming: false, status: '', pendingApproval: null }));
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            updateStream(tid, (s) => ({ ...s, streaming: false, status: '', pendingApproval: null }));
+          });
       }
     }
   };
 
   useEffect(() => {
     let cancelled = false;
+    detachOtherStreams(threadId);
     if (!threadId) {
       setMessages([]);
       return;
     }
-    setMessages([]);
+    const alreadyStreamingHere = Boolean(abortMapRef.current[threadId]);
+    if (!alreadyStreamingHere) {
+      setMessages([]);
+    }
     api
       .getChatThread(threadId)
       .then((res) => {
         if (cancelled) return;
-        setMessages(res.messages || []);
+        const fetched = res.messages || [];
+        setMessages((prev) => (alreadyStreamingHere && prev.length > fetched.length ? prev : fetched));
         setSelectedChallenge(res.thread?.challenge_name || '');
         if (res.thread?.agent_id) {
           onChangeActiveAgent(res.thread.agent_id);
         }
         if (res.active_run?.running) {
-          applyStreamEvent(threadId, 'state_sync', res.active_run);
-          attachToBackgroundRun(threadId);
+          if (!abortMapRef.current[threadId]) {
+            applyStreamEvent(threadId, 'state_sync', res.active_run);
+            void attachToBackgroundRun(threadId);
+          }
+        } else if (!abortMapRef.current[threadId]) {
+          updateStream(threadId, (s) => ({ ...s, streaming: false, status: '', pendingApproval: null }));
         }
       })
       .catch(() => {});
@@ -860,7 +971,13 @@ export function ChatWorkbenchPage({
   }, [threadId]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    // Only auto-scroll when the user is already near the bottom of the chat feed (never fight manual scroll-up)
+    const el = feedRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom < 140) {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
   }, [messages.length, liveTools.length, liveNotes.length, liveContent.length]);
 
   const readImageFiles = (files: FileList | File[]) => {
@@ -879,12 +996,15 @@ export function ChatWorkbenchPage({
 
   const handleCompact = async () => {
     if (!threadId || compacting || streaming) return;
+    const targetTid = threadId;
     setCompacting(true);
     try {
-      const res = await api.compactChatThread(threadId);
+      const res = await api.compactChatThread(targetTid);
       if (res.ok && res.message) {
-        setMessages((prev) => [...prev, res.message]);
-        updateStream(threadId, (s) => ({
+        if (currentThreadRef.current === targetTid) {
+          setMessages((prev) => [...prev, res.message]);
+        }
+        updateStream(targetTid, (s) => ({
           ...s,
           usage: {
             latest_context_tokens: Number(res.after_tokens ?? res.message?.metadata?.after_tokens_est ?? 0),
@@ -908,21 +1028,41 @@ export function ChatWorkbenchPage({
     }
   };
 
+  const runDoctor = async () => {
+    try {
+      const rep = await api.doctor();
+      setDoctorReport(rep);
+      showToast(rep.ok ? '🩺 0-Token 本机体检全部核心项通过' : '🩺 体检完成：发现待配置项，请查看上方体检卡片');
+    } catch (err: any) {
+      showToast(`体检失败: ${err?.message || String(err)}`);
+    }
+  };
+
   const executeSlashCommand = async (raw: string) => {
     const [cmd, ...restParts] = raw.trim().split(/\s+/);
     const rest = restParts.join(' ').trim();
+    if (cmd === '/doctor') {
+      setInput('');
+      await runDoctor();
+      return;
+    }
     if (cmd === '/plan') {
-      const nextPlan = !settings?.plan_before_execute;
-      await onPatchSettings({ plan_before_execute: rest ? true : nextPlan });
-      showToast(`Plan Mode 已${rest || nextPlan ? '开启' : '关闭'}`);
+      await onPatchSettings({ agent_mode: 'plan' });
+      showToast('已切换为「规划审阅模式（只读规划，不执行攻击）」');
       setInput('');
       if (rest) await handleSend(rest);
       return;
     }
-    if (cmd === '/team' || cmd === '/parallel' || cmd === '/expert' || cmd === '/standard') {
-      const mode = cmd.slice(1);
-      await onPatchSettings({ agent_mode: mode });
-      showToast(`已切换执行模式 → ${mode}`);
+    if (cmd === '/auto' || cmd === '/standard') {
+      await onPatchSettings({ agent_mode: 'auto' });
+      showToast('已切换为「自主指挥官模式（长时未解自动升级规划+多路攻坚）」');
+      setInput('');
+      if (rest) await handleSend(rest);
+      return;
+    }
+    if (cmd === '/swarm' || cmd === '/parallel') {
+      await onPatchSettings({ agent_mode: 'swarm_race' });
+      showToast('已切换为「难题多路攻坚模式（Swarm Race）」');
       setInput('');
       if (rest) await handleSend(rest);
       return;
@@ -939,14 +1079,12 @@ export function ChatWorkbenchPage({
     }
     if (cmd === '/jobs') {
       setInput('');
-      setInspectorTab('jobs');
-      setInspectorOpen(true);
+      openInspectorTab('jobs');
       return;
     }
     if (cmd === '/review') {
       setInput('');
-      setInspectorTab('review');
-      setInspectorOpen(true);
+      openInspectorTab('review');
       return;
     }
     if (cmd === '/challenges') {
@@ -961,15 +1099,19 @@ export function ChatWorkbenchPage({
     }
     if (cmd === '/export' && threadId) {
       setInput('');
-      const res = await api.exportChatMarkdown(threadId);
-      const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = res.filename || 'ctf_agent_report.md';
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast('已导出 Markdown 报告');
+      try {
+        const res = await api.exportChatMarkdown(threadId);
+        const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = res.filename || 'ctf_agent_report.md';
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('已导出 Markdown 报告');
+      } catch (err: any) {
+        showToast(`导出失败: ${err?.message || String(err)}`);
+      }
       return;
     }
     if (cmd === '/clear') {
@@ -993,17 +1135,33 @@ export function ChatWorkbenchPage({
 
     const boundTid = await onEnsureThread(selectedChallenge || null, activeAgentId || 'ctco');
     const imagesToSend = attachedImages;
+
+    if (streamsByThread[boundTid]?.streaming) {
+      if (!text) {
+        showToast('运行中追加提示不支持纯图片，请附带文字说明或等本轮结束再发截图');
+        return;
+      }
+      try {
+        const sr = await api.steerChatTurn(boundTid, { message: text });
+        if (sr?.ok) {
+          if (overrideText === undefined) setInput('');
+          showToast('⚡ 已把追加提示实时注入运行中的协调器');
+          return;
+        }
+        // Backend run already finished right before click: clear stale streaming flag and send as new turn!
+        updateStream(boundTid, (s) => ({ ...s, streaming: false, status: '' }));
+      } catch (err: any) {
+        showToast(`追加提示失败: ${err?.message || String(err)}`);
+        return;
+      }
+    }
+
     if (overrideText === undefined) {
       setInput('');
       setAttachedImages([]);
     }
 
-    if (streamsByThread[boundTid]?.streaming) {
-      await api.steerChatTurn(boundTid, { message: text });
-      showToast('⚡ 已把追加提示实时注入运行中的协调器');
-      return;
-    }
-
+    detachOtherStreams(boundTid);
     updateStream(boundTid, () => ({
       ...EMPTY_STREAM,
       streaming: true,
@@ -1028,15 +1186,48 @@ export function ChatWorkbenchPage({
         showToast(`流式连接异常: ${err?.message || String(err)}`);
       }
     } finally {
-      delete abortMapRef.current[boundTid];
-      updateStream(boundTid, (s) => ({ ...s, streaming: false, status: '' }));
-      onThreadMutated();
+      const wasAborted = ctrl.signal.aborted;
+      if (abortMapRef.current[boundTid] === ctrl) {
+        delete abortMapRef.current[boundTid];
+      }
+      if (!wasAborted) {
+        updateStream(boundTid, (s) => ({ ...s, streaming: false, status: '', pendingApproval: null }));
+        if (currentThreadRef.current === boundTid) {
+          // Ensure final persisted assistant_message is always synchronized even if SSE closed rapidly
+          api
+            .getChatThread(boundTid)
+            .then((res) => {
+              if (currentThreadRef.current === boundTid) {
+                setMessages(res.messages || []);
+              }
+            })
+            .catch(() => {});
+        }
+        onThreadMutated();
+      }
     }
   };
 
   const handleStop = async () => {
     if (!threadId) return;
-    await api.stopChatTurn(threadId).catch(() => {});
+    const tid = threadId;
+    updateStream(tid, (s) => ({ ...s, status: '⏹️ 正在停止协调器与关联求解器...' }));
+    const res = await api.stopChatTurn(tid).catch(() => null);
+    if (res?.stopped_jobs?.length) {
+      showToast(`已停止当前对话及 ${res.stopped_jobs.length} 个关联求解器`);
+    }
+    if (!res || !res.was_running) {
+      // Backend already stopped or unreachable: immediately unlock frontend state
+      abortMapRef.current[tid]?.abort();
+      delete abortMapRef.current[tid];
+      updateStream(tid, (s) => ({ ...s, streaming: false, status: '', pendingApproval: null }));
+      api
+        .getChatThread(tid)
+        .then((r) => {
+          if (currentThreadRef.current === tid) setMessages(r.messages || []);
+        })
+        .catch(() => {});
+    }
     onRefreshJobs();
   };
 
@@ -1048,18 +1239,31 @@ export function ChatWorkbenchPage({
 
   const handleForkMessage = async (msgId: string) => {
     if (!threadId) return;
-    const forked = await api.forkChatThread(threadId, msgId);
-    onSelectThread(forked.id);
-    showToast('已分叉创建新分支对话');
+    try {
+      const forked = await api.forkChatThread(threadId, msgId);
+      onSelectThread(forked.id);
+      showToast('已分叉创建新分支对话');
+    } catch (err: any) {
+      showToast(`分叉失败: ${err?.message || String(err)}`);
+    }
   };
 
   const handleEditRewind = async (msg: any) => {
     if (!threadId) return;
-    await api.rewindChatThread(threadId, msg.id);
-    const res = await api.getChatThread(threadId);
-    setMessages(res.messages || []);
-    setInput(msg.content || '');
-    showToast('已回退至此消息，可直接修改重发');
+    const tid = threadId;
+    try {
+      await api.rewindChatThread(tid, msg.id);
+      const res = await api.getChatThread(tid);
+      if (currentThreadRef.current === tid) {
+        setMessages(res.messages || []);
+        setInput(msg.content || '');
+      }
+      // Clear stale pre-rewind cached usage so context pill recalculates accurately
+      updateStream(tid, (s) => ({ ...s, usage: null }));
+      showToast('已回退至此消息，可直接修改重发');
+    } catch (err: any) {
+      showToast(`回退失败: ${err?.message || String(err)}`);
+    }
   };
 
   const handleReviewedLocal = (
@@ -1079,6 +1283,14 @@ export function ChatWorkbenchPage({
             },
       ),
     );
+    if (threadId) {
+      updateStream(threadId, (s) => ({
+        ...s,
+        tools: s.tools.map((ev: any) =>
+          ev.call_id === callId ? { ...ev, review_status: status, review_note: note } : ev,
+        ),
+      }));
+    }
   };
 
   const brainReady = Boolean(brainConfig?.configured);
@@ -1134,10 +1346,7 @@ export function ChatWorkbenchPage({
           {activeJobsCount > 0 && (
             <button
               className="chip-btn active"
-              onClick={() => {
-                setInspectorTab('jobs');
-                setInspectorOpen(true);
-              }}
+              onClick={() => openInspectorTab('jobs')}
             >
               <Loader2 size={12} className="spin" /> {activeJobsCount} 个求解任务运行中
             </button>
@@ -1161,10 +1370,7 @@ export function ChatWorkbenchPage({
           </button>
           <button
             className={`icon-btn ${inspectorOpen && inspectorTab === 'jobs' ? 'active-panel-btn' : ''}`}
-            onClick={() => {
-              setInspectorTab('jobs');
-              setInspectorOpen(true);
-            }}
+            onClick={() => openInspectorTab('jobs')}
             title="打开右侧实时求解日志流"
           >
             <Terminal size={16} />
@@ -1172,8 +1378,11 @@ export function ChatWorkbenchPage({
           <button
             className={`icon-btn ${inspectorOpen && inspectorTab !== 'jobs' ? 'active-panel-btn' : ''}`}
             onClick={() => {
-              setInspectorTab('timeline');
-              setInspectorOpen((v) => !v);
+              if (inspectorOpen) {
+                setInspectorOpen(false);
+              } else {
+                openInspectorTab('timeline');
+              }
             }}
             title="展开/收起右侧 Agent 操作轨迹与审查栏"
           >
@@ -1185,7 +1394,55 @@ export function ChatWorkbenchPage({
       {/* Main Split Workspace */}
       <div className="chat-workspace-split">
         <div className="chat-main-col">
-          <div className="chat-feed">
+          <div className="chat-feed" ref={feedRef}>
+            {doctorReport && (
+              <div
+                className="card"
+                style={{
+                  marginBottom: 14,
+                  borderColor: doctorReport.ok ? 'rgba(16, 185, 129, 0.35)' : 'rgba(245, 158, 11, 0.45)',
+                  background: 'rgba(15, 23, 42, 0.85)',
+                }}
+              >
+                <div className="row-flex" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                  <div className="row-flex" style={{ gap: 8 }}>
+                    <strong style={{ color: '#e2e8f0', fontSize: '0.88rem' }}>
+                      🩺 本机环境一键体检（0 Token 消耗）
+                    </strong>
+                    <span className={`badge ${doctorReport.ok ? 'badge-emerald' : 'badge-amber'}`}>
+                      {doctorReport.ok ? '核心就绪' : '存在待配置项'}
+                    </span>
+                  </div>
+                  <div className="row-flex" style={{ gap: 6 }}>
+                    <button className="chip-btn" onClick={() => void runDoctor()}>
+                      重新体检
+                    </button>
+                    <button className="chip-btn" onClick={() => setDoctorReport(null)}>
+                      关闭
+                    </button>
+                  </div>
+                </div>
+                <div className="grid-2" style={{ gap: 6 }}>
+                  {(doctorReport.checks || []).map((c: any) => (
+                    <div
+                      key={c.id}
+                      style={{
+                        padding: '6px 9px',
+                        borderRadius: 7,
+                        background: 'rgba(30, 41, 59, 0.72)',
+                        border: `1px solid ${c.ok ? 'rgba(16,185,129,0.22)' : 'rgba(245,158,11,0.3)'}`,
+                        fontSize: '0.78rem',
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, color: c.ok ? '#6ee7b7' : '#fcd34d' }}>
+                        {c.ok ? '✅' : '⚠️'} {c.name}
+                      </div>
+                      <div style={{ color: '#cbd5e1', marginTop: 2 }}>{c.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {messages.length === 0 && !streaming && (
               <div className="chat-empty">
                 <div className="empty-icon">
@@ -1350,13 +1607,20 @@ export function ChatWorkbenchPage({
                     <InterleavedToolStream tools={liveTools} notes={liveNotes} />
                     {pendingApproval && threadId && (
                       <ApprovalCard
+                        key={pendingApproval.approval_id}
                         approval={pendingApproval}
                         onDecide={async (decision, reason) => {
-                          await api.approveChatTool(threadId, {
-                            approval_id: pendingApproval.approval_id,
-                            decision,
-                            reason,
-                          });
+                          try {
+                            await api.approveChatTool(threadId, {
+                              approval_id: pendingApproval.approval_id,
+                              decision,
+                              reason,
+                            });
+                          } catch (err: any) {
+                            // Clear expired/404 approval card so UI never locks up
+                            updateStream(threadId, (s) => ({ ...s, pendingApproval: null }));
+                            throw err;
+                          }
                         }}
                       />
                     )}
@@ -1430,10 +1694,7 @@ export function ChatWorkbenchPage({
                   )}
                   <button
                     className="review-action-btn"
-                    onClick={() => {
-                      setInspectorTab('review');
-                      setInspectorOpen(true);
-                    }}
+                    onClick={() => openInspectorTab('review')}
                   >
                     <ClipboardCheck size={14} /> 审查
                   </button>
@@ -1585,14 +1846,27 @@ export function ChatWorkbenchPage({
                     </select>
                     <select
                       className="chip-select"
-                      value={settings?.agent_mode || 'standard'}
+                      value={
+                        settings?.agent_mode === 'swarm_race' || settings?.agent_mode === 'parallel'
+                          ? 'swarm_race'
+                          : settings?.agent_mode === 'plan'
+                            ? 'plan'
+                            : 'auto'
+                      }
                       onChange={(e) => onPatchSettings({ agent_mode: e.target.value })}
+                      title="自主指挥官模式在单题长时未解时会自动触发规划审阅+难题多路攻坚"
                     >
-                      <option value="standard">模式: 标准</option>
-                      <option value="expert">模式: 专家 Pro</option>
-                      <option value="team">模式: Team 三角色</option>
-                      <option value="parallel">模式: 并发 3 路巡检</option>
+                      <option value="auto">模式: 自主指挥官 (自动升级)</option>
+                      <option value="swarm_race">模式: 难题多路攻坚</option>
+                      <option value="plan">模式: 规划审阅 (只读)</option>
                     </select>
+                    <button
+                      className="chip-btn"
+                      onClick={() => void runDoctor()}
+                      title="0 Token 一键体检：大脑 / Docker / 题库 / 离线知识库 / MCP"
+                    >
+                      🩺 体检
+                    </button>
                     <button className="chip-btn" onClick={() => onOpenSettings('solver')}>
                       审批:{' '}
                       {settings?.approval_policy === 'ask_all'
@@ -1651,8 +1925,9 @@ export function ChatWorkbenchPage({
         </div>
 
         <AgentInspectorDrawer
-          open={inspectorOpen}
+          open={inspectorOpen && isVisible}
           initialTab={inspectorTab}
+          tabNonce={inspectorTabNonce}
           threadId={threadId}
           boardRefreshKey={boardRefreshKey}
           operations={allOperations}

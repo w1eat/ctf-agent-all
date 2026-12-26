@@ -39,6 +39,7 @@ export interface InspectorOperation {
 interface Props {
   open: boolean;
   initialTab: 'jobs' | 'board' | 'timeline' | 'review' | 'export';
+  tabNonce?: number;
   threadId: string | null;
   boardRefreshKey?: number;
   operations: InspectorOperation[];
@@ -74,6 +75,7 @@ const REVIEW_BADGE: Record<string, { label: string; cls: string }> = {
 export function AgentInspectorDrawer({
   open,
   initialTab,
+  tabNonce = 0,
   threadId,
   boardRefreshKey = 0,
   operations,
@@ -114,17 +116,19 @@ export function AgentInspectorDrawer({
 
   useEffect(() => {
     if (open) setTab(initialTab);
-  }, [initialTab, open]);
+  }, [initialTab, open, tabNonce]);
 
-  const loadBoard = async () => {
-    if (!threadId) {
+  const loadBoard = async (targetTid: string | null = threadId) => {
+    if (!targetTid) {
       setBoardItems([]);
       return;
     }
     setBoardLoading(true);
     try {
-      const res = await api.getThreadBoard(threadId);
-      setBoardItems(res.items || []);
+      const res = await api.getThreadBoard(targetTid);
+      if (targetTid === threadId) {
+        setBoardItems(res.items || []);
+      }
     } catch {
       // ignore transient error
     } finally {
@@ -133,8 +137,12 @@ export function AgentInspectorDrawer({
   };
 
   useEffect(() => {
-    if (open && threadId) {
-      void loadBoard();
+    if (!threadId) {
+      setBoardItems([]);
+      return;
+    }
+    if (open) {
+      void loadBoard(threadId);
     }
   }, [open, threadId, boardRefreshKey, tab, jobs.length]);
 
@@ -151,13 +159,34 @@ export function AgentInspectorDrawer({
 
   useEffect(() => {
     if (!open || tab !== 'jobs' || !selectedRunId) return;
+    let cancelled = false;
+    const boundTid = threadId;
+    const isRunningNow = Boolean(jobs.find((j) => j.run_id === selectedRunId)?.running);
     setJobLogs([]);
     setSolverEvents([]);
     setWaitingLogin(false);
-    api
-      .getJobStructured(selectedRunId, 80)
-      .then((res) => setSolverEvents(res.events || []))
-      .catch(() => {});
+    const mergeSolverEvents = (incoming: any[]) => {
+      setSolverEvents((prev) => {
+        const seen = new Set(prev.map((e) => `${e.ts || ''}_${e.event || ''}_${e.data?.step || ''}_${e.data?.name || ''}`));
+        const next = [...prev];
+        for (const ev of incoming) {
+          const k = `${ev.ts || ''}_${ev.event || ''}_${ev.data?.step || ''}_${ev.data?.name || ''}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            next.push(ev);
+          }
+        }
+        return next.slice(-140);
+      });
+    };
+    if (!isRunningNow) {
+      api
+        .getJobStructured(selectedRunId, 80)
+        .then((res) => {
+          if (!cancelled) mergeSolverEvents(res.events || []);
+        })
+        .catch(() => {});
+    }
     const es = new EventSource(`/api/jobs/${encodeURIComponent(selectedRunId)}/events`);
     es.addEventListener('job_snapshot', (ev: MessageEvent) => {
       try {
@@ -173,7 +202,7 @@ export function AgentInspectorDrawer({
     es.addEventListener('solver_event', (ev: MessageEvent) => {
       try {
         const d = JSON.parse(ev.data);
-        setSolverEvents((prev) => [...prev.slice(-119), d]);
+        mergeSolverEvents([d]);
       } catch {
         // ignore
       }
@@ -191,12 +220,15 @@ export function AgentInspectorDrawer({
     es.addEventListener('job_finished', () => {
       setWaitingLogin(false);
       onRefreshJobs();
-      void loadBoard();
+      if (boundTid) void loadBoard(boundTid);
       es.close();
     });
     es.onerror = () => es.close();
-    return () => es.close();
-  }, [open, tab, selectedRunId]);
+    return () => {
+      cancelled = true;
+      es.close();
+    };
+  }, [open, tab, selectedRunId, threadId]);
 
   const selectedJob = jobs.find((j) => j.run_id === selectedRunId) || null;
 
@@ -494,34 +526,64 @@ export function AgentInspectorDrawer({
                   </div>
                   <div style={{ maxHeight: 150, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
                     {solverEvents
-                      .filter((e) => ['tool_end', 'flag_confirmed', 'compacted', 'solver_finish'].includes(e.event))
-                      .slice(-12)
+                      .filter((e) =>
+                        ['tool_end', 'flag_confirmed', 'compacted', 'solver_finish', 'solver_alert', 'coordinator_guidance'].includes(
+                          e.event,
+                        ),
+                      )
+                      .slice(-14)
                       .map((ev, idx) => (
                         <div
                           key={idx}
                           style={{
                             padding: '5px 8px',
                             borderRadius: 6,
-                            background: 'rgba(15, 23, 42, 0.7)',
-                            border: '1px solid rgba(56, 189, 248, 0.16)',
+                            background:
+                              ev.event === 'solver_alert'
+                                ? 'rgba(245, 158, 11, 0.14)'
+                                : ev.event === 'coordinator_guidance'
+                                  ? 'rgba(56, 189, 248, 0.14)'
+                                  : 'rgba(15, 23, 42, 0.7)',
+                            border: `1px solid ${
+                              ev.event === 'solver_alert'
+                                ? 'rgba(245, 158, 11, 0.4)'
+                                : ev.event === 'coordinator_guidance'
+                                  ? 'rgba(56, 189, 248, 0.45)'
+                                  : 'rgba(56, 189, 248, 0.16)'
+                            }`,
                             fontSize: '0.73rem',
                           }}
                         >
                           <div className="row-flex" style={{ justifyContent: 'space-between', gap: 6 }}>
-                            <strong style={{ color: ev.event === 'flag_confirmed' ? '#4ade80' : '#e2e8f0' }}>
+                            <strong
+                              style={{
+                                color:
+                                  ev.event === 'flag_confirmed'
+                                    ? '#4ade80'
+                                    : ev.event === 'solver_alert'
+                                      ? '#fcd34d'
+                                      : ev.event === 'coordinator_guidance'
+                                        ? '#7dd3fc'
+                                        : '#e2e8f0',
+                              }}
+                            >
                               {ev.event === 'tool_end'
                                 ? `#${ev.data?.step ?? '?'} ${ev.data?.name || 'tool'}`
                                 : ev.event === 'flag_confirmed'
                                   ? `🏁 Flag 已确认: ${ev.data?.flag}`
-                                  : ev.event === 'compacted'
-                                    ? `🗜️ 上下文已压缩 (step ${ev.data?.step})`
-                                    : `✅ 结束 (${ev.data?.status})`}
+                                  : ev.event === 'solver_alert'
+                                    ? `⚠️ 卡点/跑偏预警 (step ${ev.data?.step ?? '?'})`
+                                    : ev.event === 'coordinator_guidance'
+                                      ? `🧭 收到实时纠偏指导 (${ev.data?.sender || 'coordinator'})`
+                                      : ev.event === 'compacted'
+                                        ? `🗜️ 上下文已压缩 (step ${ev.data?.step})`
+                                        : `✅ 结束 (${ev.data?.status})`}
                             </strong>
                             <span style={{ color: '#64748b', fontSize: '0.68rem' }}>{ev.model}</span>
                           </div>
-                          {ev.data?.preview && (
-                            <div style={{ color: '#94a3b8', marginTop: 2, wordBreak: 'break-all' }}>
-                              {String(ev.data.preview).slice(0, 120)}
+                          {(ev.data?.reason || ev.data?.message || ev.data?.preview) && (
+                            <div style={{ color: '#cbd5e1', marginTop: 2, wordBreak: 'break-all' }}>
+                              {String(ev.data?.reason || ev.data?.message || ev.data?.preview).slice(0, 180)}
                             </div>
                           )}
                         </div>
@@ -534,10 +596,12 @@ export function AgentInspectorDrawer({
                 {jobLogs.length === 0 ? '等待日志输出...' : jobLogs.join('\n')}
               </div>
 
-              {selectedJob && selectedJob.mode === 'coordinator' && selectedJob.running && (
+              {selectedJob && selectedJob.running && (
                 <div>
                   <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginBottom: 4 }}>
-                    实时向 Coordinator 注入 Operator 提示（等价于 ctf-msg）：
+                    {selectedJob.mode === 'single'
+                      ? '🧭 实时向运行中 Solver 注入纠偏指导（不杀进程，立即生效）：'
+                      : '实时向 Coordinator 注入 Operator 提示（等价于 ctf-msg）：'}
                   </div>
                   <div className="row-flex" style={{ gap: 6 }}>
                     <input
@@ -545,16 +609,33 @@ export function AgentInspectorDrawer({
                       style={{ flex: 1, fontSize: '0.78rem', padding: '5px 8px' }}
                       value={coordMsg}
                       onChange={(e) => setCoordMsg(e.target.value)}
-                      placeholder="例如：优先尝试 Pwn 题目，先忽略 misc..."
+                      placeholder={
+                        selectedJob.mode === 'single'
+                          ? '例如：别再扫目录了，重点测 /api/import 的 XXE 或查源码里的 admin_token...'
+                          : '例如：优先尝试 Pwn 题目，先忽略 misc...'
+                      }
                     />
                     <button
                       className="btn btn-primary"
                       style={{ padding: '5px 10px', fontSize: '0.76rem' }}
                       disabled={!coordMsg.trim()}
                       onClick={async () => {
-                        const r = await api.messageJob(selectedJob.run_id, coordMsg.trim());
-                        setCoordFeedback(r.ok ? '已投递给 Coordinator' : r.message || '投递失败');
-                        if (r.ok) setCoordMsg('');
+                        try {
+                          const r =
+                            selectedJob.mode === 'single'
+                              ? await api.guideJob(selectedJob.run_id, coordMsg.trim())
+                              : await api.messageJob(selectedJob.run_id, coordMsg.trim());
+                          setCoordFeedback(
+                            r.ok
+                              ? selectedJob.mode === 'single'
+                                ? '✅ 已实时注入该 Solver 下一步上下文'
+                                : '已投递给 Coordinator'
+                              : r.message || '投递失败',
+                          );
+                          if (r.ok) setCoordMsg('');
+                        } catch (err: any) {
+                          setCoordFeedback(`发送失败: ${err?.message || String(err)}`);
+                        }
                       }}
                     >
                       <Send size={12} /> 注入

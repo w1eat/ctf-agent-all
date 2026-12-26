@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -274,7 +275,15 @@ def _build_unified_solver_tool_schemas(deps: SolverDeps) -> list[dict[str, Any]]
                     "hypothesis_id": {"type": "string"},
                     "claim": {"type": "string"},
                     "test_id": {"type": "string"},
-                    "outcome": {"type": "string"},
+                    "outcome": {
+                        "type": "string",
+                        "enum": [
+                            "progress",
+                            "no_new_evidence",
+                            "candidate_rejected",
+                            "hypothesis_contradicted",
+                        ],
+                    },
                     "observation": {"type": "string"},
                     "scope": {"type": "string"},
                 },
@@ -626,6 +635,17 @@ class UnifiedSolver:
         self._event_log_path: Path | None = (
             Path(".runtime") / "solver_events" / f"{self.run_id}.jsonl" if self.run_id else None
         )
+        self._guidance_inbox_path: Path | None = (
+            Path(".runtime") / "solver_guidance" / f"{self.run_id}.jsonl" if self.run_id else None
+        )
+        self._guidance_offset: int = 0
+        self._consecutive_loop_warns: int = 0
+        self._consecutive_infra_errors: int = 0
+        self._consecutive_verify_fails: int = 0
+        self._last_alert_step: int = -100
+        self._last_stalled_alert_step: int = 0
+        self._attempt_started_monotonic: float = time.monotonic()
+        self._escalation_alert_sent: bool = False
 
         self._flag: str | None = None
         self._confirmed = False
@@ -655,6 +675,112 @@ class UnifiedSolver:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+    def _drain_coordinator_guidance(self) -> list[dict[str, Any]]:
+        """Read any new mid-run guidance messages appended by the Coordinator or operator UI."""
+        if self._guidance_inbox_path is None or not self._guidance_inbox_path.is_file():
+            return []
+        items: list[dict[str, Any]] = []
+        try:
+            with self._guidance_inbox_path.open("rb") as fh:
+                fh.seek(self._guidance_offset)
+                raw = fh.read()
+                if not raw:
+                    return []
+                self._guidance_offset += len(raw)
+            for ln in raw.decode("utf-8", errors="replace").splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                try:
+                    parsed = json.loads(ln_s)
+                    if isinstance(parsed, dict) and str(parsed.get("message") or "").strip():
+                        items.append(parsed)
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            pass
+        return items
+
+    def _maybe_emit_solver_alert(self, tool_name: str, out_text: str, is_loop: bool) -> None:
+        """Detect off-track loops, target 502/timeout failures, or prolonged stalls and alert Coordinator."""
+        if self._flag or self._confirmed:
+            return
+        step = self._step_count
+        low = out_text.lower()
+
+        if is_loop:
+            self._consecutive_loop_warns += 1
+        else:
+            self._consecutive_loop_warns = 0
+
+        is_infra_err = any(
+            tok in low
+            for tok in (
+                "502 bad gateway",
+                "503 service unavailable",
+                "connection refused",
+                "failed to connect",
+                "could not resolve host",
+                "curl: (7)",
+                "curl: (28)",
+                "curl: (52)",
+                "curl: (56)",
+            )
+        )
+        if is_infra_err:
+            self._consecutive_infra_errors += 1
+        else:
+            self._consecutive_infra_errors = 0
+
+        if tool_name == "verify_candidate" and ("failed" in low or "error" in low or "rejected" in low):
+            self._consecutive_verify_fails += 1
+        elif tool_name == "verify_candidate":
+            self._consecutive_verify_fails = 0
+
+        elapsed_s = time.monotonic() - self._attempt_started_monotonic
+        reason = ""
+        severity = "warn"
+        suggest_escalate = False
+
+        if self._consecutive_infra_errors >= 4 and step - self._last_alert_step >= 6:
+            reason = f"连续 {self._consecutive_infra_errors} 步遇到靶机不可达/502/超时，可能需要检查或重启靶机实例"
+            severity = "high"
+        elif self._consecutive_verify_fails >= 2 and step - self._last_alert_step >= 4:
+            reason = f"连续 {self._consecutive_verify_fails} 次 verify_candidate 失败，请核对复现脚本或 data_flow.json 格式"
+            severity = "high"
+        elif self._consecutive_loop_warns >= 2 and step - self._last_alert_step >= 6:
+            reason = f"连续 {self._consecutive_loop_warns} 次触发重复探测循环（可能方向跑偏），建议读取日志并注入纠偏指导"
+            severity = "high"
+            suggest_escalate = step >= 20 or elapsed_s >= 180
+        elif (
+            not self._escalation_alert_sent
+            and (step >= 30 or elapsed_s >= 240)
+            and step - self._last_stalled_alert_step >= 20
+        ):
+            self._escalation_alert_sent = True
+            self._last_stalled_alert_step = step
+            reason = (
+                f"已连续攻关 {step} 步（约 {int(elapsed_s)} 秒）仍未取得 Flag，已达长时未解阈值："
+                "建议先进入【规划审阅】复盘已有线索与排除项，再决定通过 `guide_solve_job` 纠偏或升级为【难题多路攻坚（多模型 Swarm Race）】！"
+            )
+            severity = "escalate"
+            suggest_escalate = True
+
+        if reason:
+            self._last_alert_step = step
+            self._emit_ui_event(
+                "solver_alert",
+                {
+                    "step": step,
+                    "elapsed_sec": round(elapsed_s, 1),
+                    "severity": severity,
+                    "tool": tool_name,
+                    "suggest_escalate": suggest_escalate,
+                    "reason": reason,
+                    "last_output_snippet": out_text[:280],
+                },
+            )
 
     def _validate_challenge_package(self) -> None:
         validate_challenge_package(self.challenge_dir, self.meta)
@@ -705,7 +831,9 @@ class UnifiedSolver:
             else Path(".runtime") / "tool_outputs"
         )
         spill_prefix = "/challenge/workspace/.tool_outputs" if self.deps.workspace_dir else ".runtime/tool_outputs"
-        archive_file = Path(".runtime") / "transcripts" / f"solver_{self.run_id or self.meta.name}_{self.model_id}.jsonl"
+        safe_run_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", self.run_id or self.meta.name).strip("_") or "run"
+        safe_model_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", self.model_id).strip("_") or "model"
+        archive_file = Path(".runtime") / "transcripts" / f"solver_{safe_run_tag}_{safe_model_tag}.jsonl"
 
         async def _post_tool_hook(
             name: str,
@@ -744,6 +872,26 @@ class UnifiedSolver:
                                 )
                     except Exception:
                         pass
+            # Check live Coordinator/Operator mid-run guidance inbox and inject into Solver context
+            guidance_items = self._drain_coordinator_guidance()
+            if guidance_items:
+                blocks = [
+                    f"[{g.get('sender', 'coordinator')}] {str(g.get('message') or '').strip()}"
+                    for g in guidance_items
+                ]
+                out += (
+                    "\n\n<coordinator_guidance>\n"
+                    "【协调器/指挥官实时纠偏指导 — 请优先阅读并立即据此调整攻关方向，不要忽略！】\n"
+                    + "\n".join(blocks)
+                    + "\n</coordinator_guidance>"
+                )
+                self._consecutive_loop_warns = 0
+                self._consecutive_infra_errors = 0
+                self.tracer.event("coordinator_guidance_received", step=self._step_count, count=len(guidance_items))
+                logger.info("[%s Step %d] Received %d coordinator guidance message(s)", self.agent_name, self._step_count, len(guidance_items))
+
+            # Emit real-time alert to Coordinator if stuck, hitting target 502s, or stalled long-term
+            self._maybe_emit_solver_alert(name, out, is_loop)
             return out
 
         self._runtime = UnifiedAgentRuntime(
@@ -986,11 +1134,10 @@ class UnifiedSolver:
                 return "Interactive challenge workflow is unavailable."
             res = await interact(
                 self.deps.challenge_name,
-                message=str(args.get("message") or ""),
-                values=dict(args.get("values") or {}),
-                files=dict(args.get("files") or {}),
+                str(args.get("message") or ""),
+                role=self.deps.role,
             )
-            return str(res)
+            return json.dumps(res, ensure_ascii=False, default=str) if not isinstance(res, str) else res
         if name == "view_image":
             res = await do_view_image(self.deps.sandbox, str(args.get("filename") or ""), self.deps.use_vision)
             if isinstance(res, tuple):
@@ -1020,24 +1167,41 @@ class UnifiedSolver:
             svr_filter = str(args.get("server") or "").strip().lower()
             limit = max(1, min(int(args.get("limit") or 12), 40))
             matches: list[dict[str, Any]] = []
-            servers = full.get("servers") if isinstance(full, dict) else {}
-            if isinstance(servers, dict):
-                for sname, sinfo in servers.items():
-                    if svr_filter and svr_filter not in str(sname).lower():
+            # SolverMcpGateway.list_analysis_tools returns flat "tools" list (also support legacy "servers" dict)
+            flat_tools = full.get("tools") if isinstance(full, dict) else None
+            if isinstance(flat_tools, list):
+                for t in flat_tools:
+                    if not isinstance(t, dict):
                         continue
-                    tools_list = sinfo.get("tools") if isinstance(sinfo, dict) else []
-                    for t in tools_list or []:
-                        if not isinstance(t, dict):
+                    sname = str(t.get("server") or "")
+                    if svr_filter and svr_filter not in sname.lower():
+                        continue
+                    hay = f"{sname} {t.get('name', '')} {t.get('description', '')}".lower()
+                    if not q or all(tok in hay for tok in q.split()):
+                        matches.append(t)
+            else:
+                servers = full.get("servers") if isinstance(full, dict) else {}
+                if isinstance(servers, dict):
+                    for sname, sinfo in servers.items():
+                        if svr_filter and svr_filter not in str(sname).lower():
                             continue
-                        hay = f"{sname} {t.get('name', '')} {t.get('description', '')}".lower()
-                        if not q or all(tok in hay for tok in q.split()):
-                            matches.append({"server": sname, **t})
+                        tools_list = sinfo.get("tools") if isinstance(sinfo, dict) else []
+                        for t in tools_list or []:
+                            if not isinstance(t, dict):
+                                continue
+                            hay = f"{sname} {t.get('name', '')} {t.get('description', '')}".lower()
+                            if not q or all(tok in hay for tok in q.split()):
+                                matches.append({"server": sname, **t})
+            status_map = full.get("status") if isinstance(full, dict) else {}
+            files_list = full.get("files") if isinstance(full, dict) and full.get("files") is not None else (
+                status_map.get("files", []) if isinstance(status_map, dict) else []
+            )
             return json.dumps(
                 {
                     "query": q,
                     "matched": len(matches),
                     "tools": matches[:limit],
-                    "files": full.get("files") if isinstance(full, dict) else [],
+                    "files": files_list,
                 },
                 ensure_ascii=False,
                 default=str,
@@ -1177,7 +1341,10 @@ class UnifiedSolver:
 
         self._messages.append({"role": "user", "content": user_prompt})
         max_steps = int(getattr(self.settings, "solver_max_tool_steps_per_attempt", 0) or 0) or 60
-        max_cost = float(getattr(self.settings, "solver_max_cost_usd", 0) or 0)
+        total_budget = float(getattr(self.settings, "solver_max_cost_usd", 0) or 0)
+        agent_u = self.cost_tracker.by_agent.get(self.agent_name)
+        spent_so_far = float(agent_u.cost_usd) if agent_u else 0.0
+        max_cost = max(0.01, total_budget - spent_so_far) if total_budget > 0 else 0.0
         timeout_s = int(getattr(self.settings, "solver_attempt_timeout_seconds", 0) or 0)
         provider_spec = provider_from_spec(self.model_spec)
 

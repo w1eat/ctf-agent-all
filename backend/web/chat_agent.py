@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import os
@@ -43,8 +44,8 @@ from backend.web.llm_brain import (
 )
 from backend.web.runtime_settings import (
     EFFORT_PRESETS,
-    EXPERT_DOMAIN_PROMPTS,
     AgentRuntimeSettings,
+    canonical_agent_mode,
     load_runtime_settings,
 )
 from backend.web.store import WebUIStore, new_id
@@ -66,8 +67,11 @@ SYSTEM_PROMPT_TEMPLATE = """你是 **CTCO（CTF Coordinator Orchestrator）总�
    - **求解器子代理（`start_solve_job`）负责的事（深度攻关首选）**：
      - 每次调用 `create_local_challenge` + `start_solve_job(mode="single", challenge="<dir_name>")`，就相当于派出一名拥有完整 **Linux Docker 沙箱（`ctf-sandbox`，内置 pwntools/gdb/radare2/angr/sqlmap/z3/MCP）+ 多模型 Swarm 并行能力** 的独立求解子代理在后台攻关，既不撑爆主上下文，又能在右侧「求解流」和「题目与中文题解」中实时追踪。
      - **何时必须派发求解器子代理**：除了明显 1–2 次请求就能秒杀的极简接口题外，凡是涉及多轮渗透、漏洞利用、逆向/二进制/密码/取证、带附件分析，或试探 2–3 步未出 Flag 的题目，**优先建题落盘并调用 `start_solve_job(mode="single", ...)` 派发给求解器子代理攻关**！
-     - **支持多题并发**：在平台并发配额允许内，可为多道题分别建包并连续调用 `start_solve_job` 并行跑，再用 `list_solve_jobs` / `get_solve_job_logs` 轮询进展、回收 Flag 并提交。
-     - **严禁重复手做已派发题目**：一旦某道题已通过 `start_solve_job` 派发给求解器子代理，**禁止**你在主对话再写脚本重复探测同一道题！系统会在子代理出 Flag 或结束时主动推送 `<subagent_notification>` 唤醒你，你收到后应立即回收核实 Flag、提交、关容器并开下一题。
+     - **支持多题并发与实时监工纠偏**：在平台并发配额允许内，可为多道题分别建包并连续调用 `start_solve_job` 并行跑，再用 `wait_for_solve_jobs` / `list_solve_jobs` / `get_solve_job_logs` 响应式监控进展。**当你通过 `get_solve_job_logs` 或收到 `solver_alert` 卡点预警发现某个正在运行的 Solver 方向跑偏、卡在死循环、参数报错或靶机刚重启时，不要盲目杀进程重开——优先调用 `guide_solve_job(run_id, guidance)` 向该 Solver 实时注入纠偏指导，保留其沙箱现场继续攻关！**
+     - **长时未解自动升级（规划审阅 + 难题多路攻坚）**：如果某道题运行超过阈值（如 ≥30 步 / ≥4 分钟，或收到 `escalate` 级 `solver_alert`）仍未取得突破，立即在主对话内执行二阶段升级：
+       1. **【阶段 A · 规划审阅】**：调用 `get_solve_job_logs` + `search_knowledge` + `load_ctf_skill(domain)` 复盘该题已确认的资产/源码/已排除方向，向用户输出精炼的《瓶颈复盘与多路攻击面规划》（列出 2–3 条差异化突破路径）；
+       2. **【阶段 B · 难题多路攻坚（Swarm Race）】**：若单路只需纠偏，立刻 `guide_solve_job`；若单路确已陷入死胡同，停止低效单路并调用 `start_solve_job(mode="single", challenge=..., models=[...2~3 个不同模型或切入点...])` 开启多路并发攻坚（并在需要时把差异化攻击思路分别通过 `guide_solve_job` 注入），首路验证 Flag 立即提交释放容器！
+     - **严禁重复手做已派发题目 & 严禁 Shell `sleep` 盲等**：一旦某道题已通过 `start_solve_job` 派发给求解器子代理，**禁止**你在主对话再写脚本重复探测同一道题！当并发槽位全满需要等待子代理出结果时，**必须调用 `wait_for_solve_jobs(timeout_sec=60)`**（禁止 `run_shell` 里 `Start-Sleep` / `sleep`），系统会在任意子代理出 Flag、发出卡点预警、结束或用户追加指令时 0ms 立刻唤醒你并推送 `<subagent_notification>`。
    - **自定义专项子代理（`delegate_to_agent`）负责的事**：
      - 当目标仅在宿主机 VPN 可达（Docker 容器无法直连内网）或需要特定领域 Agent 独立上下文攻坚时，先用 `list_agents` 查看可用 Agent，再通过 `delegate_to_agent` 把单题完整信息隔离委派给子 Agent 执行，避免主线程上下文膨胀。
    - **整场在线比赛网站**：用户提供标准 CTF 网站 URL 时，可直接调 `start_solve_job(mode="coordinator", ...)`（支持 `ctco` / `claude` / `codex` 或自定义协调器）。
@@ -131,6 +135,7 @@ TEAM_ROLE_DEFS: dict[str, dict[str, Any]] = {
             "create_local_challenge",
             "start_solve_job",
             "list_solve_jobs",
+            "wait_for_solve_jobs",
             "get_solve_job_logs",
             "send_coordinator_message",
             "confirm_platform_login",
@@ -201,6 +206,9 @@ PARALLEL_SUBAGENT_DEFS: list[dict[str, Any]] = [
 
 _ACTIVE_CANCEL_EVENT: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
     "_ctco_active_cancel_event", default=None
+)
+_ACTIVE_STEER_EVENT: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+    "_ctco_active_steer_event", default=None
 )
 _ACTIVE_THREAD_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
     "_ctco_active_thread_id", default=""
@@ -426,6 +434,12 @@ def _summarize_tool_result(name: str, payload: dict[str, Any]) -> str:
         return f"已启动 {res.get('mode')} 任务 run_id={res.get('run_id')}"
     if name == "list_solve_jobs" and isinstance(res, dict):
         return f"UI 任务 {len(res.get('jobs') or [])} 个 | 历史运行 {len(res.get('historical_state_runs') or [])} 条"
+    if name == "wait_for_solve_jobs" and isinstance(res, dict):
+        wb = res.get("woken_by", "timeout")
+        el = res.get("elapsed_sec", 0)
+        rc = len(res.get("running_jobs") or [])
+        fc = len(res.get("flagged_jobs") or [])
+        return f"唤醒({wb}, {el}s) · 运行中 {rc} 个 / 含 Flag {fc} 个"
     if name == "get_solve_job_logs" and isinstance(res, dict):
         return f"状态 {res.get('status')} | 返回 {len(res.get('logs') or [])} 行日志"
     if name == "send_coordinator_message" and isinstance(res, dict):
@@ -438,9 +452,11 @@ def _summarize_tool_result(name: str, payload: dict[str, Any]) -> str:
         return f"外部知识快照已同步 ({res.get('snapshot_id', 'ok')})"
     if name == "build_or_verify_sandbox" and isinstance(res, dict):
         return f"已启动 Docker 沙箱任务 run_id={res.get('run_id')}"
-    if name == "search_knowledge" and isinstance(res, dict):
-        hits = res.get("results") or res.get("hits") or []
+    if name == "search_knowledge":
+        hits = res if isinstance(res, list) else ((res.get("results") or res.get("hits") or []) if isinstance(res, dict) else [])
         return f"命中 {len(hits)} 条离线知识"
+    if name == "guide_solve_job" and isinstance(res, dict):
+        return "已向运行中求解器注入实时指导" if res.get("ok") else str(res.get("message", "指导注入失败"))
     if name == "read_knowledge_doc" and isinstance(res, dict):
         return f"读取文档 {res.get('document_id') or res.get('title') or ''}"
     if name == "list_knowledge_inbox" and isinstance(res, dict):
@@ -495,6 +511,8 @@ class CtfOperatorChatAgent:
             repo_root=self.repo_root,
             delegate_handler=self._delegate_to_subagent,
             thread_id_getter=_ACTIVE_THREAD_ID.get,
+            cancel_event_getter=_ACTIVE_CANCEL_EVENT.get,
+            steer_event_getter=_ACTIVE_STEER_EVENT.get,
             allow_local_exec=allow_local_exec,
         )
 
@@ -526,23 +544,42 @@ class CtfOperatorChatAgent:
         model_ov = str(agent_profile.get("model_override") or "").strip()
         base_ov = str(agent_profile.get("base_url_override") or "").strip()
         key_ov = str(agent_profile.get("api_key_override") or "").strip()
+        if "••••" in key_ov:
+            key_ov = ""
         key_env_ov = str(agent_profile.get("api_key_env_override") or "").strip()
+
+        provider_switched = bool(
+            (proto and proto != base.protocol)
+            or (base_ov and base_ov.rstrip("/") != base.base_url.rstrip("/"))
+            or key_env_ov
+        )
+        if provider_switched and not key_ov:
+            # Never leak the global Brain's saved API key onto a different provider/endpoint or custom env var
+            merged["api_key"] = ""
 
         if proto in {"openai_compat", "anthropic", "gemini"}:
             merged["protocol"] = proto
-            if not base_ov:
-                if proto == "anthropic":
+            if proto == "anthropic":
+                if not base_ov:
                     merged["base_url"] = "https://api.anthropic.com/v1"
-                    merged["provider"] = "anthropic"
-                    merged["api_key_env"] = key_env_ov or "ANTHROPIC_API_KEY"
-                    if not key_ov and env_cfg.anthropic_api_key:
-                        merged["api_key"] = env_cfg.anthropic_api_key
-                elif proto == "gemini":
+                merged["provider"] = "anthropic"
+                merged["api_key_env"] = key_env_ov or "ANTHROPIC_API_KEY"
+                if not key_ov and not key_env_ov and env_cfg.anthropic_api_key:
+                    merged["api_key"] = env_cfg.anthropic_api_key
+            elif proto == "gemini":
+                if not base_ov:
                     merged["base_url"] = "https://generativelanguage.googleapis.com/v1beta"
-                    merged["provider"] = "gemini"
-                    merged["api_key_env"] = key_env_ov or "GEMINI_API_KEY"
-                    if not key_ov and env_cfg.gemini_api_key:
-                        merged["api_key"] = env_cfg.gemini_api_key
+                merged["provider"] = "gemini"
+                merged["api_key_env"] = key_env_ov or "GEMINI_API_KEY"
+                if not key_ov and not key_env_ov and env_cfg.gemini_api_key:
+                    merged["api_key"] = env_cfg.gemini_api_key
+            elif proto == "openai_compat" and base.protocol != "openai_compat":
+                if not base_ov:
+                    merged["base_url"] = env_cfg.base_url or "https://api.openai.com/v1"
+                merged["provider"] = "openai"
+                merged["api_key_env"] = key_env_ov or "OPENAI_API_KEY"
+                if not key_ov and not key_env_ov and (env_cfg.openai_api_key or env_cfg.api_key):
+                    merged["api_key"] = env_cfg.openai_api_key or env_cfg.api_key
         if base_ov:
             merged["base_url"] = base_ov
         if model_ov:
@@ -665,6 +702,8 @@ class CtfOperatorChatAgent:
             repo_root=self.repo_root,
             delegate_handler=None,  # Prevent recursive delegation loops
             thread_id_getter=_ACTIVE_THREAD_ID.get,
+            cancel_event_getter=_ACTIVE_CANCEL_EVENT.get,
+            steer_event_getter=_ACTIVE_STEER_EVENT.get,
             allow_local_exec=self.allow_local_exec,
         )
         allowed = resolve_allowed_tools_for_agent(profile)
@@ -672,7 +711,8 @@ class CtfOperatorChatAgent:
             allowed = allowed - {"delegate_to_agent"}
         tool_schemas = sub_registry.get_tool_schemas(settings=settings, allowed_names=allowed)
         sys_prompt = self._build_system_prompt(settings, agent_profile=profile)
-        parent_ctx = self._build_parent_context_snippet(_ACTIVE_THREAD_ID.get(), max_chars=2400)
+        parent_tid = _ACTIVE_THREAD_ID.get()
+        parent_ctx = self._build_parent_context_snippet(parent_tid, max_chars=2400)
         initial_prompt = (
             f"<parent_thread_context>\n{parent_ctx}\n</parent_thread_context>\n\n<delegated_task>\n{task}\n</delegated_task>"
             if parent_ctx
@@ -683,6 +723,9 @@ class CtfOperatorChatAgent:
         reply = ""
         steps = 0
         cancel_ev = _ACTIVE_CANCEL_EVENT.get()
+        sub_hooks = CoordinatorHooks(
+            store=self.store, job_manager=self.job_manager, thread_id=parent_tid
+        )
         sub_ctx_window = get_context_window(brain_cfg.model, brain_cfg.is_local_endpoint())
         sub_max_steps = max(3, int(settings.max_steps_subagent))
         loop_detector = LoopDetector(window=12, warn_threshold=3)
@@ -696,12 +739,26 @@ class CtfOperatorChatAgent:
                 threshold_pct=settings.auto_compact_threshold_pct,
             )
             steps = step
-            resp = await brain.complete(
+            llm_coro = brain.complete(
                 system_prompt=sys_prompt,
                 messages=msgs,
                 tools=tool_schemas,
                 reasoning_effort=profile.get("reasoning_effort") or settings.reasoning_effort,
             )
+            if cancel_ev is not None:
+                lt = asyncio.create_task(llm_coro)
+                cw = asyncio.create_task(cancel_ev.wait())
+                done_l, _ = await asyncio.wait({lt, cw}, return_when=asyncio.FIRST_COMPLETED)
+                if cw in done_l and lt not in done_l:
+                    lt.cancel()
+                    with contextlib.suppress(BaseException):
+                        await lt
+                    reply = "子 Agent 已随主任务停止信号中止。"
+                    break
+                cw.cancel()
+                resp = lt.result()
+            else:
+                resp = await llm_coro
             if resp.raw_error:
                 return {"ok": False, "agent_id": agent_id, "error": resp.raw_error}
             if resp.tool_calls:
@@ -716,9 +773,33 @@ class CtfOperatorChatAgent:
                 for tc in resp.tool_calls:
                     if cancel_ev and cancel_ev.is_set():
                         break
-                    res = await sub_registry.execute(
-                        name=tc.name, arguments=tc.arguments, settings=settings
-                    )
+                    ok_hook, hook_reason, hook_args = await sub_hooks.pre_tool_use(tc.name, dict(tc.arguments))
+                    exec_args = hook_args if hook_args is not None else tc.arguments
+                    if not ok_hook:
+                        res: dict[str, Any] = {
+                            "ok": False,
+                            "blocked_by_hook": True,
+                            "error": hook_reason or "被安全护栏拦截",
+                            "duration_ms": 0.0,
+                        }
+                    elif cancel_ev is not None:
+                        et = asyncio.create_task(
+                            sub_registry.execute(name=tc.name, arguments=exec_args, settings=settings)
+                        )
+                        cw2 = asyncio.create_task(cancel_ev.wait())
+                        done_e, _ = await asyncio.wait({et, cw2}, return_when=asyncio.FIRST_COMPLETED)
+                        if cw2 in done_e and et not in done_e:
+                            et.cancel()
+                            with contextlib.suppress(BaseException):
+                                await asyncio.wait_for(et, timeout=1.5)
+                            res = {"ok": False, "cancelled": True, "error": "子 Agent 操作已中止", "duration_ms": 0.0}
+                        else:
+                            cw2.cancel()
+                            res = et.result()
+                    else:
+                        res = await sub_registry.execute(
+                            name=tc.name, arguments=exec_args, settings=settings
+                        )
                     tool_recaps.append(f"{tc.name}: {_summarize_tool_result(tc.name, res)}")
                     out_text = _format_tool_output_with_spill(
                         res,
@@ -726,8 +807,15 @@ class CtfOperatorChatAgent:
                         call_id=tc.id,
                         max_inline_chars=5000,
                     )
-                    if loop_detector.observe(tc.name, tc.arguments, _normalize_result_for_loop_detect(res)) == "warn":
+                    is_loop = (
+                        ok_hook
+                        and not res.get("cancelled")
+                        and loop_detector.observe(tc.name, exec_args, _normalize_result_for_loop_detect(res)) == "warn"
+                    )
+                    if is_loop:
                         out_text += f"\n\n[Loop Detector Warning] {LOOP_WARNING_MESSAGE}"
+                    if ok_hook and not res.get("cancelled"):
+                        out_text, _ = await sub_hooks.post_tool_use(tc.name, exec_args, res, out_text, is_loop)
                     msgs.append(
                         {
                             "role": "tool",
@@ -736,6 +824,8 @@ class CtfOperatorChatAgent:
                             "content": out_text,
                         }
                     )
+                    if res.get("cancelled"):
+                        break
                 continue
             reply = resp.content.strip()
             break
@@ -767,14 +857,33 @@ class CtfOperatorChatAgent:
         }
 
     def _build_runtime_directives(self, settings: AgentRuntimeSettings, role_extra: str = "") -> str:
-        lines = ["## 当前运行配置（Harness 与模式约束）"]
+        lines = ["## 当前运行配置（Harness 与协作模式约束）"]
         lines.append(f"- {EFFORT_PRESETS[settings.reasoning_effort]['directive']}")
-        if settings.plan_before_execute:
-            lines.append("- **【先规划再执行 (Plan Mode)】**：先在回复或思考开头给出简明操作计划，再依次调用工具。")
-        if settings.agent_mode == "expert":
-            lines.append(f"- **【专家模式已启用】**：{EXPERT_DOMAIN_PROMPTS[settings.expert_domain]}")
-        elif settings.agent_mode in {"team", "parallel"} and role_extra:
-            lines.append(f"- **【多智能体协同职责】**：\n{role_extra}")
+        mode = canonical_agent_mode(settings.agent_mode)
+        if mode == "plan":
+            lines.append(
+                "- **【当前模式：规划审阅模式 (Plan & Review · 只读)】**：\n"
+                "  1. 你当前仅允许执行只读侦察、读取题包/日志、检索离线知识库 (`search_knowledge` / `load_ctf_skill`) 与分析源码；\n"
+                "  2. **严禁**启动求解任务、修改/写入工作区文件、执行攻击脚本或提交 Flag；\n"
+                "  3. 输出结构化的《攻击面拆解与多路攻坚计划》（列出每道题优先级、候选漏洞面、建议派发模型与验证路径），等待用户确认后再切回自主指挥官或难题多路攻坚模式执行。"
+            )
+        elif mode == "swarm_race":
+            lines.append(
+                "- **【当前模式：难题多路攻坚模式 (Swarm Race)】**：\n"
+                "  1. 先用 1–3 步快速完成【规划审阅】（读题/查日志/查离线知识库 + `load_ctf_skill`），明确列出 2–3 条相互独立的攻击假设；\n"
+                "  2. 调用 `start_solve_job(mode=\"single\", challenge=..., models=[...至少 2 个不同模型或并发实例...])` 启动多路 Docker UnifiedSolver 并行竞速，必要时配合 `guide_solve_job` 给运行中求解器分配不同验证方向；\n"
+                "  3. 用 `wait_for_solve_jobs` 监听结果，任意一路拿到已核验 Flag 立即提交并 `stop_solve_job` 止损释放资源。"
+            )
+        else:
+            lines.append(
+                "- **【当前模式：自主指挥官模式 (Auto Coordinator)】**：\n"
+                "  - 全权统筹整场赛事：评估题目优先级 → 按需调用 `load_ctf_skill(domain)` → 建题并并发派发多个 Docker UnifiedSolver → `wait_for_solve_jobs` 监听 → 收到卡点/跑偏预警后用 `guide_solve_job` 中途纠偏；\n"
+                f"  - **长时未解自动升级规则**：若某题连续运行超过 {settings.auto_escalate_stall_steps} 步 / {settings.auto_escalate_stall_seconds} 秒仍无突破，自动先做【规划审阅】复盘已有证据与排除项，再升级为【难题多路攻坚（多模型 Swarm Race）】！"
+            )
+        if settings.plan_before_execute and mode != "plan":
+            lines.append("- **【先规划再执行 (Plan Before Execute)】**：执行变更/开题/求解操作前，先在文本中给出简明作战计划，再依次调用工具。")
+        if role_extra:
+            lines.append(f"- **【阶段协同职责】**：\n{role_extra}")
         lines.append(
             f"- 审批策略：`{settings.approval_policy}` | 默认平台：`{settings.default_platform}` | "
             f"默认模型：`{', '.join(settings.default_models)}` | 自动提交：`{'开启' if settings.allow_submit_by_default else '关闭(演练)'}`"
@@ -1190,6 +1299,9 @@ class CtfOperatorChatAgent:
                     steered.append(steer_queue.get_nowait())
                 except asyncio.QueueEmpty:
                     break
+            ev_s = _ACTIVE_STEER_EVENT.get()
+            if ev_s is not None:
+                ev_s.clear()
             return steered
 
         step = 0
@@ -1202,12 +1314,21 @@ class CtfOperatorChatAgent:
                 ).strip()
                 break
 
-            for s_msg in _drain_steer():
-                if s_msg.get("is_system_event"):
-                    sys_content = str(s_msg.get("content") or "")
+            drained = _drain_steer()
+            sys_msgs = [m for m in drained if m.get("is_system_event")]
+            user_msgs = [m for m in drained if not m.get("is_system_event")]
+            if sys_msgs:
+                # Deduplicate & batch all subagent system alerts arrived before this step into one clean card
+                unique_lines: list[str] = []
+                for sm in sys_msgs:
+                    txt = str(sm.get("content") or "").strip()
+                    if txt and txt not in unique_lines:
+                        unique_lines.append(txt)
+                if unique_lines:
+                    merged_sys = "\n".join(f"- {ln}" for ln in unique_lines) if len(unique_lines) > 1 else unique_lines[0]
                     steer_item = {
                         "role": "user",
-                        "content": f"<subagent_notification>\n{sys_content}\n</subagent_notification>",
+                        "content": f"<subagent_notification>\n{merged_sys}\n</subagent_notification>",
                     }
                     working_messages.append(steer_item)
                     if persist_to_ledger:
@@ -1216,37 +1337,39 @@ class CtfOperatorChatAgent:
                         )
                     note_rec = {
                         "id": new_id("note"),
-                        "step": step,
+                        "step": step + 1,
                         "agent_role": agent_role,
                         "before_call_id": "",
                         "kind": "text",
-                        "text": f"📣 **子代理自动汇报**：{sys_content}",
+                        "text": f"📣 **子代理自动汇报**：\n{merged_sys}" if len(unique_lines) > 1 else f"📣 **子代理自动汇报**：{merged_sys}",
                     }
                     all_step_notes.append(note_rec)
                     yield {"event": "assistant_note", "data": note_rec}
                     yield {
                         "event": "status",
                         "data": {
-                            "step": step,
+                            "step": step + 1,
                             "model": brain_cfg.model,
                             "agent_role": agent_role,
                             "message": f"{role_prefix}📣 收到求解器子代理自动汇报，正在调度处理...",
                         },
                     }
-                else:
-                    steer_item = {
-                        "role": "user",
-                        "content": f"【用户在运行途中实时追加了新指令，请立即响应】\n{s_msg['content']}",
-                    }
-                    working_messages.append(steer_item)
-                    if persist_to_ledger:
-                        self.store.append_llm_items(
-                            thread_id, [steer_item], chat_message_id=asst_msg_id
-                        )
-                    yield {"event": "user_steered", "data": s_msg}
+            for s_msg in user_msgs:
+                steer_item = {
+                    "role": "user",
+                    "content": f"【用户在运行途中实时追加了新指令，请立即响应】\n{s_msg['content']}",
+                }
+                working_messages.append(steer_item)
+                if persist_to_ledger:
+                    self.store.append_llm_items(
+                        thread_id,
+                        [steer_item],
+                        chat_message_id=str(s_msg.get("id") or asst_msg_id),
+                    )
+                yield {"event": "user_steered", "data": s_msg}
 
             if settings.auto_compaction:
-                did_compact, archive_rel = await self._compact_messages_llm(
+                compact_coro = self._compact_messages_llm(
                     thread_id=thread_id,
                     brain=brain,
                     working_messages=working_messages,
@@ -1259,6 +1382,28 @@ class CtfOperatorChatAgent:
                     persist_to_ledger=persist_to_ledger,
                     asst_msg_id=asst_msg_id,
                 )
+                if cancel_event is not None:
+                    c_task = asyncio.create_task(compact_coro)
+                    stop_w = asyncio.create_task(cancel_event.wait())
+                    done_c, _ = await asyncio.wait(
+                        {c_task, stop_w}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if stop_w in done_c and c_task not in done_c:
+                        c_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await c_task
+                        did_compact, archive_rel = False, ""
+                    else:
+                        stop_w.cancel()
+                        did_compact, archive_rel = c_task.result()
+                else:
+                    did_compact, archive_rel = await compact_coro
+                if cancel_event and cancel_event.is_set():
+                    final_text = (
+                        f"{final_text}\n\n> ⏹️ 已在运行中途手动停止（已保留以上 {len(all_tool_events)} 次已完成操作与证据）。"
+                        f"{_build_stop_checkpoint_summary(all_tool_events)}"
+                    ).strip()
+                    break
                 if did_compact:
                     last_prompt_tokens = 0
                     arch_note = f"（原文归档至 {archive_rel}）" if archive_rel else ""
@@ -1309,6 +1454,7 @@ class CtfOperatorChatAgent:
                     if r.raw_error and settings.auto_retry_on_error and any(
                         k in r.raw_error for k in ("429", "502", "503", "504", "timeout", "Connection")
                     ):
+                        await q.put(("content_reset", ""))
                         await asyncio.sleep(1.0)
                         r = await brain.complete(
                             system_prompt=system_prompt,
@@ -1342,6 +1488,10 @@ class CtfOperatorChatAgent:
                 if item is None:
                     break
                 dkind, dchunk = item
+                if dkind == "content_reset":
+                    streamed_any_content = False
+                    yield {"event": "content_reset", "data": {"step": step, "agent_role": agent_role}}
+                    continue
                 if dkind == "content_delta":
                     streamed_any_content = True
                 yield {"event": dkind, "data": {"step": step, "agent_role": agent_role, "delta": dchunk}}
@@ -1469,36 +1619,42 @@ class CtfOperatorChatAgent:
                     label = TOOL_LABELS.get(tc.name, tc.name)
                     if approval_broker is not None:
                         async with approval_broker.lock:
+                            if cancel_event and cancel_event.is_set():
+                                break
                             need_ap, scope_key, ap_reason = approval_broker.check_needed(
                                 tool_name=tc.name, settings=settings
                             )
                             if need_ap:
                                 ap_id = new_id("apr")
                                 ap_ev = approval_broker.create_request(approval_id=ap_id, scope_key=scope_key)
-                                yield {
-                                    "event": "approval_required",
-                                    "data": {
-                                        "approval_id": ap_id,
-                                        "thread_id": thread_id,
-                                        "call_id": tc.id,
-                                        "tool_name": tc.name,
-                                        "label": label,
-                                        "scope_key": scope_key,
-                                        "arguments": tc.arguments,
-                                        "reason": ap_reason,
-                                    },
-                                }
-                                waiters: set[asyncio.Task[Any]] = {asyncio.create_task(ap_ev.wait())}
-                                if cancel_event:
-                                    waiters.add(asyncio.create_task(cancel_event.wait()))
-                                _, pending_w = await asyncio.wait(
-                                    waiters, return_when=asyncio.FIRST_COMPLETED
-                                )
-                                for pw in pending_w:
-                                    pw.cancel()
-                                slot = approval_broker.pending.pop(
-                                    ap_id, {"decision": "deny", "reason": "cancelled"}
-                                )
+                                waiters: set[asyncio.Task[Any]] = set()
+                                try:
+                                    yield {
+                                        "event": "approval_required",
+                                        "data": {
+                                            "approval_id": ap_id,
+                                            "thread_id": thread_id,
+                                            "call_id": tc.id,
+                                            "tool_name": tc.name,
+                                            "label": label,
+                                            "scope_key": scope_key,
+                                            "arguments": tc.arguments,
+                                            "reason": ap_reason,
+                                        },
+                                    }
+                                    waiters = {asyncio.create_task(ap_ev.wait())}
+                                    if cancel_event:
+                                        waiters.add(asyncio.create_task(cancel_event.wait()))
+                                    await asyncio.wait(
+                                        waiters, return_when=asyncio.FIRST_COMPLETED
+                                    )
+                                finally:
+                                    for pw in waiters:
+                                        if not pw.done():
+                                            pw.cancel()
+                                    slot = approval_broker.pending.pop(
+                                        ap_id, {"decision": "deny", "reason": "cancelled"}
+                                    )
                                 if cancel_event and cancel_event.is_set():
                                     break
                                 decision = str(slot["decision"])
@@ -1561,9 +1717,35 @@ class CtfOperatorChatAgent:
                             "duration_ms": 0.0,
                         }
                     else:
-                        tool_res = await self.registry.execute(
-                            name=tc.name, arguments=exec_args, settings=settings
-                        )
+                        if cancel_event is not None:
+                            exec_task = asyncio.create_task(
+                                self.registry.execute(
+                                    name=tc.name, arguments=exec_args, settings=settings
+                                )
+                            )
+                            c_wait = asyncio.create_task(cancel_event.wait())
+                            done_t, _ = await asyncio.wait(
+                                {exec_task, c_wait}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if c_wait in done_t and exec_task not in done_t:
+                                exec_task.cancel()
+                                try:
+                                    await asyncio.wait_for(exec_task, timeout=1.5)
+                                except BaseException:
+                                    pass
+                                tool_res = {
+                                    "ok": False,
+                                    "cancelled": True,
+                                    "error": "操作已随停止信号中断",
+                                    "duration_ms": 0.0,
+                                }
+                            else:
+                                c_wait.cancel()
+                                tool_res = exec_task.result()
+                        else:
+                            tool_res = await self.registry.execute(
+                                name=tc.name, arguments=exec_args, settings=settings
+                            )
                     summary = _summarize_tool_result(tc.name, tool_res)
                     ev_record = {
                         "call_id": tc.id,
@@ -1606,7 +1788,7 @@ class CtfOperatorChatAgent:
                                 "message": f"{role_prefix}🔁 检测到重复工具调用循环，已向模型注入换向提醒与离线知识提示...",
                             },
                         }
-                    if hook_allowed:
+                    if hook_allowed and not tool_res.get("cancelled"):
                         tool_text, new_cands = await hooks.post_tool_use(
                             tc.name, exec_args, tool_res, tool_text, is_loop
                         )
@@ -1623,6 +1805,8 @@ class CtfOperatorChatAgent:
                     }
                     working_messages.append(tool_msg)
                     batch_tool_msgs.append(tool_msg)
+                    if tool_res.get("cancelled"):
+                        break
 
                 if persist_to_ledger and batch_tool_msgs:
                     done_ids = {str(m.get("tool_call_id") or "") for m in batch_tool_msgs}
@@ -1638,6 +1822,38 @@ class CtfOperatorChatAgent:
                             [persisted_asst, *batch_tool_msgs],
                             chat_message_id=asst_msg_id,
                         )
+                if cancel_event and cancel_event.is_set():
+                    final_text = (
+                        f"{final_text}\n\n> ⏹️ 已在运行中途手动停止（已保留以上 {len(all_tool_events)} 次已完成操作与证据）。"
+                        f"{_build_stop_checkpoint_summary(all_tool_events)}"
+                    ).strip()
+                    break
+                continue
+
+            # Before concluding the turn, check if a user steer / subagent alert arrived during the final LLM step
+            late_steers = _drain_steer()
+            if late_steers and step < max_steps and not (cancel_event and cancel_event.is_set()):
+                if resp.content.strip():
+                    draft_asst = {"role": "assistant", "content": resp.content.strip()}
+                    working_messages.append(draft_asst)
+                    if persist_to_ledger:
+                        self.store.append_llm_items(
+                            thread_id, [draft_asst], chat_message_id=asst_msg_id
+                        )
+                    draft_note = {
+                        "id": new_id("note"),
+                        "step": step,
+                        "agent_role": agent_role,
+                        "before_call_id": "",
+                        "kind": "text",
+                        "text": resp.content.strip(),
+                    }
+                    all_step_notes.append(draft_note)
+                    yield {"event": "assistant_note", "data": draft_note}
+                # Re-enqueue drained items so top-of-loop processes & persists them uniformly
+                if steer_queue is not None:
+                    for item in late_steers:
+                        steer_queue.put_nowait(item)
                 continue
 
             final_text = resp.content.strip() or "（模型未输出正文）"
@@ -1665,24 +1881,43 @@ class CtfOperatorChatAgent:
                     "content": "已到达本阶段工具步数上限，请立即停止调用工具，仅基于以上真实工具返回结果整理一份精炼结构化的交接/阶段总结简报。",
                 }
             )
-            wrap_resp = await brain.complete(
+            wrap_coro = brain.complete(
                 system_prompt=system_prompt,
                 messages=working_messages,
                 tools=[],
                 reasoning_effort=settings.reasoning_effort,
             )
-            if wrap_resp.usage:
-                pt = int(wrap_resp.usage.get("prompt_tokens") or 0)
-                ct = int(wrap_resp.usage.get("completion_tokens") or 0)
-                usage_acc["prompt_tokens"] += pt
-                usage_acc["completion_tokens"] += ct
-                usage_acc["total_tokens"] = usage_acc["prompt_tokens"] + usage_acc["completion_tokens"]
-                usage_acc["latest_context_tokens"] = pt + ct
-                yield {"event": "usage_update", "data": dict(usage_acc)}
-            if not wrap_resp.raw_error and wrap_resp.content.strip():
-                final_text = wrap_resp.content.strip()
+            if cancel_event is not None:
+                wt = asyncio.create_task(wrap_coro)
+                cw_w = asyncio.create_task(cancel_event.wait())
+                done_w, _ = await asyncio.wait({wt, cw_w}, return_when=asyncio.FIRST_COMPLETED)
+                if cw_w in done_w and wt not in done_w:
+                    wt.cancel()
+                    with contextlib.suppress(BaseException):
+                        await wt
+                    wrap_resp = None
+                    final_text = (
+                        f"> ⏹️ 已在运行中途手动停止（已保留以上 {len(all_tool_events)} 次已完成操作与证据）。"
+                        f"{_build_stop_checkpoint_summary(all_tool_events)}"
+                    ).strip()
+                else:
+                    cw_w.cancel()
+                    wrap_resp = wt.result()
             else:
-                final_text = f"（本阶段已执行 {steps_used} 步并自动交棒，请结合工具记录继续推进。）"
+                wrap_resp = await wrap_coro
+            if wrap_resp is not None:
+                if wrap_resp.usage:
+                    pt = int(wrap_resp.usage.get("prompt_tokens") or 0)
+                    ct = int(wrap_resp.usage.get("completion_tokens") or 0)
+                    usage_acc["prompt_tokens"] += pt
+                    usage_acc["completion_tokens"] += ct
+                    usage_acc["total_tokens"] = usage_acc["prompt_tokens"] + usage_acc["completion_tokens"]
+                    usage_acc["latest_context_tokens"] = pt + ct
+                    yield {"event": "usage_update", "data": dict(usage_acc)}
+                if not wrap_resp.raw_error and wrap_resp.content.strip():
+                    final_text = wrap_resp.content.strip()
+                else:
+                    final_text = f"（本阶段已执行 {steps_used} 步并自动交棒，请结合工具记录继续推进。）"
 
         yield {"event": "_subloop_done", "data": {"content": final_text, "steps": steps_used}}
 
@@ -1696,6 +1931,7 @@ class CtfOperatorChatAgent:
         images: list[dict[str, Any]] | None = None,
         cancel_event: asyncio.Event | None = None,
         steer_queue: asyncio.Queue[dict[str, Any]] | None = None,
+        steer_event: asyncio.Event | None = None,
         approval_broker: ApprovalBroker | None = None,
         settings_override: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
@@ -1806,7 +2042,9 @@ class CtfOperatorChatAgent:
                         chat_message_id=prior_ui_rows[-1]["id"],
                     )
 
-        runtime_ctx = self._build_runtime_context_block(active_challenge, settings, thread_id=thread_id)
+        runtime_ctx = await asyncio.to_thread(
+            self._build_runtime_context_block, active_challenge, settings, thread_id=thread_id
+        )
         llm_user_content = f"{user_message}\n\n{runtime_ctx}" if runtime_ctx else user_message
         llm_user_item: dict[str, Any] = {"role": "user", "content": llm_user_content}
         if stored_images and settings.enable_image_upload and settings.image_send_to_brain:
@@ -1820,7 +2058,18 @@ class CtfOperatorChatAgent:
         )
 
         cancel_token = _ACTIVE_CANCEL_EVENT.set(cancel_event)
+        steer_token = _ACTIVE_STEER_EVENT.set(steer_event)
         thread_token = _ACTIVE_THREAD_ID.set(thread_id)
+        effective_mode = canonical_agent_mode(settings.agent_mode)
+        effective_allowed_tools = agent_allowed_tools
+        if effective_mode == "plan":
+            # Enforce read-only tool boundary in Plan & Review mode
+            base_tools = (
+                set(agent_allowed_tools)
+                if agent_allowed_tools is not None
+                else set(TOOL_LABELS.keys())
+            )
+            effective_allowed_tools = base_tools - APPROVAL_GATED_TOOLS - {"delegate_to_agent", "guide_solve_job"}
         try:
             if settings.agent_mode == "team":
                 team_roles = ("recon_analyst", "exploit_dev", "verifier_writer")
@@ -1884,7 +2133,7 @@ class CtfOperatorChatAgent:
                         self.store.append_llm_items(
                             thread_id, [asst_handoff], chat_message_id=asst_msg_id
                         )
-                        if idx_r == len(team_roles) - 1:
+                        if idx_r == len(team_roles) - 1 or (cancel_event and cancel_event.is_set()):
                             persisted_final_assistant = True
                     if idx_r + 1 < len(team_roles) and not (cancel_event and cancel_event.is_set()):
                         next_title = TEAM_ROLE_DEFS[team_roles[idx_r + 1]]["title"]
@@ -1969,50 +2218,55 @@ class CtfOperatorChatAgent:
                     for sdef in PARALLEL_SUBAGENT_DEFS
                     if sdef["role"] in sub_reports
                 ]
-
-                yield {"event": "content_reset", "data": {}}
-                synth_prompt = self._build_system_prompt(
-                    settings,
-                    role_extra=(
-                        "你是并发汇总官：请综合 3 路只读并发巡检子代理的真实核查简报，给出统一清晰、可立即落地的行动结论。"
-                        "注意：并发巡检子代理仅被分配只读权限，切勿将此误判为主协调器缺少 http/shell 工具。"
-                    ),
-                    agent_profile=agent_profile,
-                )
-                synth_user_msg = {
-                    "role": "user",
-                    "content": "【3 路并发巡检子代理核查结果】\n\n" + "\n\n---\n\n".join(ordered_reports),
-                }
-                self.store.append_llm_items(
-                    thread_id, [synth_user_msg], chat_message_id=asst_msg_id
-                )
-                synth_msgs = _sanitize_llm_messages([*base_history, synth_user_msg])
-                async for ev in self._run_react_subloop(
-                    brain=brain,
-                    brain_cfg=brain_cfg,
-                    settings=settings,
-                    thread_id=thread_id,
-                    system_prompt=synth_prompt,
-                    working_messages=synth_msgs,
-                    allowed_tools=set(),
-                    agent_role="verifier_writer",
-                    role_title_override="⚡ 并发总控汇总",
-                    cancel_event=cancel_event,
-                    steer_queue=steer_queue,
-                    approval_broker=approval_broker,
-                    all_tool_events=all_tool_events,
-                    all_thinking=all_thinking,
-                    all_step_notes=all_step_notes,
-                    usage_acc=usage_acc,
-                    max_steps=4,
-                    persist_to_ledger=True,
-                    asst_msg_id=asst_msg_id,
-                ):
-                    if ev["event"] == "_subloop_done":
-                        final_content = str(ev["data"]["content"])
-                        total_steps += int(ev["data"]["steps"])
-                    else:
-                        yield ev
+                if cancel_event and cancel_event.is_set():
+                    final_content = (
+                        f"> ⏹️ 已在并发巡检中途手动停止（已保留以上 {len(all_tool_events)} 次已完成操作与证据）。"
+                        f"{_build_stop_checkpoint_summary(all_tool_events)}"
+                    ).strip()
+                else:
+                    yield {"event": "content_reset", "data": {}}
+                    synth_prompt = self._build_system_prompt(
+                        settings,
+                        role_extra=(
+                            "你是并发汇总官：请综合 3 路只读并发巡检子代理的真实核查简报，给出统一清晰、可立即落地的行动结论。"
+                            "注意：并发巡检子代理仅被分配只读权限，切勿将此误判为主协调器缺少 http/shell 工具。"
+                        ),
+                        agent_profile=agent_profile,
+                    )
+                    synth_user_msg = {
+                        "role": "user",
+                        "content": "【3 路并发巡检子代理核查结果】\n\n" + "\n\n---\n\n".join(ordered_reports),
+                    }
+                    self.store.append_llm_items(
+                        thread_id, [synth_user_msg], chat_message_id=asst_msg_id
+                    )
+                    synth_msgs = _sanitize_llm_messages([*base_history, synth_user_msg])
+                    async for ev in self._run_react_subloop(
+                        brain=brain,
+                        brain_cfg=brain_cfg,
+                        settings=settings,
+                        thread_id=thread_id,
+                        system_prompt=synth_prompt,
+                        working_messages=synth_msgs,
+                        allowed_tools=set(),
+                        agent_role="verifier_writer",
+                        role_title_override="⚡ 并发总控汇总",
+                        cancel_event=cancel_event,
+                        steer_queue=steer_queue,
+                        approval_broker=approval_broker,
+                        all_tool_events=all_tool_events,
+                        all_thinking=all_thinking,
+                        all_step_notes=all_step_notes,
+                        usage_acc=usage_acc,
+                        max_steps=4,
+                        persist_to_ledger=True,
+                        asst_msg_id=asst_msg_id,
+                    ):
+                        if ev["event"] == "_subloop_done":
+                            final_content = str(ev["data"]["content"])
+                            total_steps += int(ev["data"]["steps"])
+                        else:
+                            yield ev
             else:
                 sys_prompt = self._build_system_prompt(
                     settings, agent_profile=agent_profile
@@ -2047,26 +2301,48 @@ class CtfOperatorChatAgent:
                             await chunk_q.put(None)
 
                     sdk_task = asyncio.create_task(_run_sdk())
+                    sdk_cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event else None
                     while True:
-                        piece = await chunk_q.get()
+                        if cancel_event and cancel_event.is_set():
+                            sdk_task.cancel()
+                            break
+                        gt = asyncio.create_task(chunk_q.get())
+                        wset: set[asyncio.Task[Any]] = {gt}
+                        if sdk_cancel_task:
+                            wset.add(sdk_cancel_task)
+                        done_s, _ = await asyncio.wait(wset, return_when=asyncio.FIRST_COMPLETED)
+                        if sdk_cancel_task and sdk_cancel_task in done_s:
+                            gt.cancel()
+                            sdk_task.cancel()
+                            break
+                        piece = gt.result()
                         if piece is None:
                             break
                         yield {"event": "content_delta", "data": {"step": 1, "delta": piece}}
-                    ok_sdk, sdk_text, sdk_err = await sdk_task
-                    if ok_sdk:
+                    if sdk_cancel_task and not sdk_cancel_task.done():
+                        sdk_cancel_task.cancel()
+                    if cancel_event and cancel_event.is_set():
+                        with contextlib.suppress(BaseException):
+                            await asyncio.wait_for(sdk_task, timeout=1.0)
                         used_native_claude = True
-                        final_content = sdk_text
+                        final_content = "> ⏹️ 已在 Claude SDK 执行中途手动停止。"
                         total_steps = 1
                     else:
-                        yield {"event": "content_reset", "data": {}}
-                        yield {
-                            "event": "status",
-                            "data": {
-                                "step": 1,
-                                "model": brain_cfg.model,
-                                "message": f"本机 Claude SDK 未就绪 ({sdk_err[:60]})，自动回退至大脑 {brain_cfg.model} + 全套 CTCO 工具执行...",
-                            },
-                        }
+                        ok_sdk, sdk_text, sdk_err = await sdk_task
+                        if ok_sdk:
+                            used_native_claude = True
+                            final_content = sdk_text
+                            total_steps = 1
+                        else:
+                            yield {"event": "content_reset", "data": {}}
+                            yield {
+                                "event": "status",
+                                "data": {
+                                    "step": 1,
+                                    "model": brain_cfg.model,
+                                    "message": f"本机 Claude SDK 未就绪 ({sdk_err[:60]})，自动回退至大脑 {brain_cfg.model} + 全套 CTCO 工具执行...",
+                                },
+                            }
                 if not used_native_claude:
                     async for ev in self._run_react_subloop(
                         brain=brain,
@@ -2075,7 +2351,7 @@ class CtfOperatorChatAgent:
                         thread_id=thread_id,
                         system_prompt=sys_prompt,
                         working_messages=list(base_history),
-                        allowed_tools=agent_allowed_tools,
+                        allowed_tools=effective_allowed_tools,
                         agent_role=None,
                         role_title_override=None,
                         cancel_event=cancel_event,
@@ -2096,7 +2372,13 @@ class CtfOperatorChatAgent:
                             yield ev
         finally:
             _ACTIVE_THREAD_ID.reset(thread_token)
+            _ACTIVE_STEER_EVENT.reset(steer_token)
             _ACTIVE_CANCEL_EVENT.reset(cancel_token)
+
+        # Guard against thread deletion while the background turn was unwinding (avoid FK IntegrityError)
+        if self.store.get_chat_thread(thread_id) is None:
+            yield {"event": "done", "data": {"thread_id": thread_id, "deleted": True}}
+            return
 
         if final_content and not persisted_final_assistant:
             self.store.append_llm_items(

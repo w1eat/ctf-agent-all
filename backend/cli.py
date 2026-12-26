@@ -186,8 +186,29 @@ def main(
     if models:
         model_specs = list(models)
     elif settings.model_name:
-        known_providers = ("openai/", "deepseek/", "google/", "anthropic/", "bedrock/", "azure/", "codex/", "claude-sdk/", "zen/")
-        spec = settings.model_name if settings.model_name.startswith(known_providers) else f"openai/{settings.model_name}"
+        known_providers = (
+            "openai/",
+            "deepseek/",
+            "google/",
+            "gemini/",
+            "anthropic/",
+            "bedrock/",
+            "azure/",
+            "codex/",
+            "claude-sdk/",
+            "zen/",
+            "ollama/",
+        )
+        if settings.model_name.startswith(known_providers):
+            spec = settings.model_name
+        elif settings.model_name.lower().startswith("deepseek") and not settings.base_url:
+            spec = f"deepseek/{settings.model_name}"
+        elif settings.model_name.lower().startswith("gemini"):
+            spec = f"google/{settings.model_name}"
+        elif settings.model_name.lower().startswith("claude") and settings.anthropic_api_key:
+            spec = f"anthropic/{settings.model_name}"
+        else:
+            spec = f"openai/{settings.model_name}"
         model_specs = [spec]
     else:
         model_specs = list(DEFAULT_MODELS)

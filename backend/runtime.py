@@ -395,7 +395,8 @@ def brain_config_from_model_spec(
         base = (settings.base_url or settings.deepseek_base_url or "https://api.deepseek.com").rstrip("/")
         if not base.endswith("/v1") and not base.endswith("/chat/completions"):
             base = f"{base}/v1"
-        key = settings.api_key or settings.deepseek_api_key or (ui_brain.resolved_api_key() if ui_brain else "")
+        ui_key = ui_brain.resolved_api_key() if (ui_brain and ui_brain.provider == "deepseek") else ""
+        key = settings.api_key or settings.deepseek_api_key or ui_key
         return BrainConfig(
             provider="deepseek",
             protocol="openai_compat",
@@ -407,12 +408,12 @@ def brain_config_from_model_spec(
         )
 
     if provider == "openai":
-        base = (settings.base_url or (ui_brain.base_url if ui_brain else "") or "https://api.openai.com/v1").rstrip("/")
+        compat_ui = ui_brain if (ui_brain and ui_brain.provider in {"openai", "custom", "openrouter", "siliconflow", "dashscope"}) else None
+        base = (settings.base_url or (compat_ui.base_url if compat_ui else "") or "https://api.openai.com/v1").rstrip("/")
         key = (
             settings.api_key
             or settings.openai_api_key
-            or settings.deepseek_api_key
-            or (ui_brain.resolved_api_key() if ui_brain else "")
+            or (compat_ui.resolved_api_key() if compat_ui else "")
         )
         return BrainConfig(
             provider="openai",
@@ -449,7 +450,8 @@ def brain_config_from_model_spec(
         )
 
     if provider == "anthropic":
-        key = settings.anthropic_api_key or (ui_brain.resolved_api_key() if ui_brain else "")
+        ui_key = ui_brain.resolved_api_key() if (ui_brain and ui_brain.provider == "anthropic") else ""
+        key = settings.anthropic_api_key or ui_key
         return BrainConfig(
             provider="anthropic",
             protocol="anthropic",
@@ -461,7 +463,8 @@ def brain_config_from_model_spec(
         )
 
     if provider in {"google", "gemini"}:
-        key = settings.gemini_api_key or (ui_brain.resolved_api_key() if ui_brain else "")
+        ui_key = ui_brain.resolved_api_key() if (ui_brain and ui_brain.provider in {"google", "gemini"}) else ""
+        key = settings.gemini_api_key or ui_key
         return BrainConfig(
             provider="gemini",
             protocol="gemini",
@@ -584,6 +587,29 @@ class UnifiedAgentRuntime:
         raw_error: str | None = None
         tool_events_log: list[dict[str, Any]] = []
 
+        async def _race_cancel(coro: Any) -> tuple[bool, Any]:
+            if cancel_event is None:
+                return False, await coro
+            if cancel_event.is_set():
+                close_fn = getattr(coro, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                return True, None
+            work_task = asyncio.create_task(coro)
+            stop_task = asyncio.create_task(cancel_event.wait())
+            done, _ = await asyncio.wait(
+                {work_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if stop_task in done and work_task not in done:
+                work_task.cancel()
+                try:
+                    await asyncio.wait_for(work_task, timeout=1.5)
+                except BaseException:
+                    pass
+                return True, None
+            stop_task.cancel()
+            return False, work_task.result()
+
         for step in range(1, max_steps + 1):
             if cancel_event and cancel_event.is_set():
                 stop_reason = "cancelled"
@@ -595,15 +621,21 @@ class UnifiedAgentRuntime:
                 break
 
             if self.auto_compaction:
-                did_compact, summary_txt, kept_tail = await compact_messages_llm(
-                    brain=self.brain,
-                    working_messages=messages,
-                    context_window=self.context_window,
-                    latest_prompt_tokens=last_prompt_tokens,
-                    threshold_pct=self.auto_compact_threshold_pct,
-                    archive_path=self.archive_path,
-                    archive_display_path=self.archive_display_path,
+                was_cancelled, comp_res = await _race_cancel(
+                    compact_messages_llm(
+                        brain=self.brain,
+                        working_messages=messages,
+                        context_window=self.context_window,
+                        latest_prompt_tokens=last_prompt_tokens,
+                        threshold_pct=self.auto_compact_threshold_pct,
+                        archive_path=self.archive_path,
+                        archive_display_path=self.archive_display_path,
+                    )
                 )
+                if was_cancelled:
+                    stop_reason = "cancelled"
+                    break
+                did_compact, summary_txt, kept_tail = comp_res
                 if did_compact:
                     compactions += 1
                     last_prompt_tokens = 0
@@ -620,22 +652,35 @@ class UnifiedAgentRuntime:
             steps_used = step
             yield {"event": "step_start", "data": {"step": step, "model": self.brain_cfg.model}}
 
-            resp = await self.brain.complete(
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tools,
-                reasoning_effort=reasoning_effort,
-            )
-            if resp.raw_error and auto_retry_on_error and any(
-                k in resp.raw_error for k in ("429", "502", "503", "504", "timeout", "Connection")
-            ):
-                await asyncio.sleep(1.0)
-                resp = await self.brain.complete(
+            was_cancelled, resp = await _race_cancel(
+                self.brain.complete(
                     system_prompt=system_prompt,
                     messages=messages,
                     tools=tools,
                     reasoning_effort=reasoning_effort,
                 )
+            )
+            if was_cancelled:
+                stop_reason = "cancelled"
+                break
+            if resp.raw_error and auto_retry_on_error and any(
+                k in resp.raw_error for k in ("429", "502", "503", "504", "timeout", "Connection")
+            ):
+                was_cancelled, _ = await _race_cancel(asyncio.sleep(1.0))
+                if was_cancelled:
+                    stop_reason = "cancelled"
+                    break
+                was_cancelled, resp = await _race_cancel(
+                    self.brain.complete(
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=tools,
+                        reasoning_effort=reasoning_effort,
+                    )
+                )
+                if was_cancelled:
+                    stop_reason = "cancelled"
+                    break
 
             if resp.usage:
                 pt = int(resp.usage.get("prompt_tokens") or 0)
@@ -716,7 +761,10 @@ class UnifiedAgentRuntime:
                         is_loop = False
                     else:
                         try:
-                            raw_out = await execute_tool(tc.name, args, tc.id)
+                            was_cancelled, raw_out = await _race_cancel(execute_tool(tc.name, args, tc.id))
+                            if was_cancelled:
+                                stop_reason = "cancelled"
+                                break
                         except Exception as exc:
                             raw_out = f"Tool error ({tc.name}): {exc}"
                         formatted = format_tool_output_with_spill(
@@ -741,6 +789,15 @@ class UnifiedAgentRuntime:
                                 tc.name, args, raw_out, formatted, is_loop
                             )
 
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": formatted,
+                    }
+                    messages.append(tool_msg)
+                    batch_tool_msgs.append(tool_msg)
+
                     ev_item = {
                         "step": step,
                         "call_id": tc.id,
@@ -754,17 +811,10 @@ class UnifiedAgentRuntime:
                     tool_events_log.append(ev_item)
                     yield {"event": "tool_end", "data": ev_item}
 
-                    tool_msg = {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": formatted,
-                    }
-                    messages.append(tool_msg)
-                    batch_tool_msgs.append(tool_msg)
                     if tc.name in stop_tools and blocked_reason is None:
                         stopped_by_tool = True
                         final_text = formatted
+                        break
 
                 if batch_tool_msgs:
                     done_ids = {str(m["tool_call_id"]) for m in batch_tool_msgs}
@@ -776,6 +826,8 @@ class UnifiedAgentRuntime:
                             "event": "ledger_batch",
                             "data": {"items": [{**asst_msg, "tool_calls": done_tcs}, *batch_tool_msgs]},
                         }
+                if stop_reason == "cancelled":
+                    break
                 if stopped_by_tool:
                     stop_reason = "stop_tool"
                     break
@@ -790,17 +842,24 @@ class UnifiedAgentRuntime:
                     final_text = f"{final_text}\n\n{extra_note}".strip()
             break
         else:
-            stop_reason = "max_steps"
-            if wrap_up_prompt and not (cancel_event and cancel_event.is_set()):
+            if not (cancel_event and cancel_event.is_set()):
+                stop_reason = "max_steps"
+            else:
+                stop_reason = "cancelled"
+            if wrap_up_prompt and stop_reason == "max_steps":
                 messages[:] = sanitize_messages(messages)
                 messages.append({"role": "user", "content": wrap_up_prompt})
-                wrap_resp = await self.brain.complete(
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    tools=[],
-                    reasoning_effort=reasoning_effort,
+                was_cancelled, wrap_resp = await _race_cancel(
+                    self.brain.complete(
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=[],
+                        reasoning_effort=reasoning_effort,
+                    )
                 )
-                if not wrap_resp.raw_error and wrap_resp.content.strip():
+                if was_cancelled:
+                    stop_reason = "cancelled"
+                elif not wrap_resp.raw_error and wrap_resp.content.strip():
                     final_text = wrap_resp.content.strip()
                     messages.append({"role": "assistant", "content": final_text})
 

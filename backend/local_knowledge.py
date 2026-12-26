@@ -160,7 +160,10 @@ class LocalKnowledge(ExternalKnowledge):
                     finally:
                         db.close()
                 target.parent.mkdir(parents=True, exist_ok=True)
-                building.rename(target)
+                if target.exists() and not (target / "index.sqlite3").is_file():
+                    shutil.rmtree(target, ignore_errors=True)
+                if not target.exists():
+                    building.rename(target)
             finally:
                 if building.exists():
                     shutil.rmtree(building)
@@ -295,19 +298,26 @@ def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_
     if candidate.is_absolute():
         raw_path = candidate
     else:
-        cwd_candidate = (Path.cwd() / candidate).resolve()
+        cwd_candidate = Path.cwd() / candidate
         try:
-            cwd_candidate.relative_to(inbox)
-            raw_path = Path.cwd() / candidate
+            cwd_candidate.resolve(strict=False).relative_to(inbox)
+            raw_path = cwd_candidate
         except ValueError:
             raw_path = inbox / candidate
     path = raw_path.resolve()
     try:
         rel = path.relative_to(inbox)
-        raw_rel = raw_path.resolve(strict=False).relative_to(inbox) if raw_path.is_absolute() else raw_path.relative_to(inbox)
+        if raw_path.is_absolute():
+            # Keep raw_path un-resolved relative to inbox so symlink components remain detectable
+            try:
+                raw_rel = raw_path.relative_to(inbox)
+            except ValueError:
+                raw_rel = raw_path.parent.resolve().relative_to(inbox) / raw_path.name
+        else:
+            raw_rel = raw_path.relative_to(inbox)
     except ValueError as exc:
         raise ValueError("Draft must be inside knowledge/inbox") from exc
-    if any(_is_link(inbox.joinpath(*raw_rel.parts[:index]))
+    if _is_link(raw_path) or any(_is_link(inbox.joinpath(*raw_rel.parts[:index]))
            for index in range(1, len(raw_rel.parts) + 1)) or (
         path.suffix.lower() != ".md" or not path.is_file()
     ):
@@ -331,7 +341,10 @@ def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_
         )
     else:
         fm_raw, body_rest = content.split("\n---\n", 1)
-        metadata = yaml.safe_load(fm_raw.removeprefix("---\n"))
+        try:
+            metadata = yaml.safe_load(fm_raw.removeprefix("---\n"))
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Draft has invalid YAML frontmatter: {exc}") from exc
         strict_ok = (
             isinstance(metadata, dict)
             and metadata.get("verification_status") == "verified"

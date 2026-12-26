@@ -27,7 +27,7 @@ export function SolveWorkbenchPage({
   onRefresh,
 }: Props) {
   const [mode, setMode] = useState<'single' | 'coordinator'>('single');
-  const [challenge, setChallenge] = useState(challenges[0]?.dir_name || '');
+  const [challenge, setChallenge] = useState(challenges[0]?.rel_path || challenges[0]?.dir_name || '');
   const [platform, setPlatform] = useState<'local' | 'ctfd' | 'auto'>(settings?.default_platform || 'local');
   const [platformUrl, setPlatformUrl] = useState('');
   const [coordinator, setCoordinator] = useState<string>(settings?.default_coordinator || 'ctco');
@@ -62,7 +62,7 @@ export function SolveWorkbenchPage({
   }, [initialRunId]);
 
   useEffect(() => {
-    if (!challenge && challenges.length > 0) setChallenge(challenges[0].dir_name);
+    if (!challenge && challenges.length > 0) setChallenge(challenges[0].rel_path || challenges[0].dir_name);
   }, [challenges, challenge]);
 
   useEffect(() => {
@@ -180,11 +180,14 @@ export function SolveWorkbenchPage({
             <div>
               <label className="field-label">目标题目</label>
               <select className="select" value={challenge} onChange={(e) => setChallenge(e.target.value)}>
-                {challenges.map((c) => (
-                  <option key={c.dir_name} value={c.dir_name}>
-                    [{c.category}] {c.name} ({c.state})
-                  </option>
-                ))}
+                {challenges.map((c) => {
+                  const val = c.rel_path || c.dir_name;
+                  return (
+                    <option key={val} value={val}>
+                      [{c.category}] {c.name} ({c.state})
+                    </option>
+                  );
+                })}
               </select>
             </div>
           ) : (
@@ -452,7 +455,7 @@ export function SolveWorkbenchPage({
             {liveLogs.length === 0 ? '选择任务后实时展示输出日志...' : liveLogs.join('\n')}
           </div>
 
-          {selectedJob && selectedJob.mode === 'coordinator' && selectedJob.running && (
+          {selectedJob && selectedJob.running && (
             <div>
               <div className="row-flex" style={{ gap: 8 }}>
                 <input
@@ -460,27 +463,40 @@ export function SolveWorkbenchPage({
                   style={{ flex: 1 }}
                   value={opMsg}
                   onChange={(e) => setOpMsg(e.target.value)}
-                  placeholder="向运行中的 Coordinator 实时注入 Operator 指令（例如：请优先攻克某题 / 跳过某题）..."
+                  placeholder={
+                    selectedJob.mode === 'single'
+                      ? '向运行中的 Solver 实时注入纠偏指导（不杀进程，立即进入下一步上下文）...'
+                      : '向运行中的 Coordinator 实时注入 Operator 指令（例如：请优先攻克某题 / 跳过某题）...'
+                  }
                 />
                 <button
                   className="btn btn-primary"
                   disabled={!opMsg.trim()}
                   onClick={async () => {
                     try {
-                      const r = await api.messageJob(selectedJob.run_id, opMsg.trim());
-                      setOpFeedback(r.ok ? '已成功投递至 Coordinator 收件箱' : r.message || '投递失败');
+                      const r =
+                        selectedJob.mode === 'single'
+                          ? await api.guideJob(selectedJob.run_id, opMsg.trim())
+                          : await api.messageJob(selectedJob.run_id, opMsg.trim());
+                      setOpFeedback(
+                        r.ok
+                          ? selectedJob.mode === 'single'
+                            ? '✅ 已实时注入该 Solver 下一步上下文'
+                            : '已成功投递至 Coordinator 收件箱'
+                          : r.message || '投递失败',
+                      );
                       if (r.ok) setOpMsg('');
                     } catch (err: any) {
                       setOpFeedback(`发送失败: ${err?.message || String(err)}`);
                     }
                   }}
                 >
-                  <Send size={14} /> 发送指令
+                  <Send size={14} /> {selectedJob.mode === 'single' ? '注入指导' : '发送指令'}
                 </button>
               </div>
-              {opFeedback && <div style={{ fontSize: '0.8rem', color: '#7dd3fc', marginTop: 6 }}>{opFeedback}</div>}
             </div>
           )}
+          {opFeedback && <div style={{ fontSize: '0.8rem', color: '#7dd3fc', marginTop: 6 }}>{opFeedback}</div>}
         </div>
       </div>
 

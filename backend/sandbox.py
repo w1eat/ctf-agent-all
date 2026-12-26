@@ -473,21 +473,29 @@ class DockerSandbox:
         return result
 
     async def write_file(self, path: str, content: str | bytes) -> None:
-        """Write a file into the container via tar archive."""
+        """Write a file into the container via tar archive, preserving nested subdirectories."""
         if not self._container:
             raise RuntimeError("Sandbox not started")
 
         target = PurePosixPath(path)
         if not target.name or target.name in {".", ".."}:
             raise ValueError(f"Invalid container file path: {path!r}")
-        parent = str(target.parent) if target.is_absolute() else "/challenge/workspace"
+        if target.is_absolute():
+            full_target = target
+        else:
+            full_target = PurePosixPath("/challenge/workspace") / target
+        parent = str(full_target.parent)
+        if parent not in {"/", "/challenge", "/challenge/workspace"}:
+            import shlex
+
+            await self.exec(f"mkdir -p {shlex.quote(parent)}", timeout_s=10)
 
         if isinstance(content, str):
             content = content.encode("utf-8")
 
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name=target.name)
+            info = tarfile.TarInfo(name=full_target.name)
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
         buf.seek(0)
@@ -508,46 +516,48 @@ class DockerSandbox:
 
     async def stop(self) -> None:
         global _capacity_in_use
-        if self._container:
-            try:
-                await self._container.delete(force=True)
-            except aiodocker.exceptions.DockerError as exc:
-                if exc.status != 404:
-                    logger.warning("Could not remove sandbox container: %s", exc)
-                    return
-            except Exception:
-                logger.warning("Could not remove sandbox container", exc_info=True)
-                return
-            self._container = None
-            if self._tracked:
-                await _track_stop()
-                self._tracked = False
-
         try:
-            if self._capacity is not None:
-                self._capacity.release()
-                self._capacity = None
-                _capacity_in_use -= 1
+            if self._container:
+                try:
+                    await self._container.delete(force=True)
+                except aiodocker.exceptions.DockerError as exc:
+                    if exc.status != 404:
+                        logger.warning("Could not remove sandbox container: %s", exc)
+                except Exception:
+                    logger.warning("Could not remove sandbox container", exc_info=True)
+                finally:
+                    self._container = None
+                    if self._tracked:
+                        await _track_stop()
+                        self._tracked = False
         finally:
-            if self._docker:
-                try:
-                    await self._docker.close()
-                except Exception:
-                    pass
-                self._docker = None
+            try:
+                if self._capacity is not None:
+                    self._capacity.release()
+                    self._capacity = None
+                    _capacity_in_use = max(0, _capacity_in_use - 1)
+            finally:
+                if self._docker:
+                    try:
+                        await self._docker.close()
+                    except Exception:
+                        pass
+                    self._docker = None
 
-            if self.workspace_dir:
-                import shutil
-                try:
-                    shutil.rmtree(self.workspace_dir, ignore_errors=True)
-                except Exception:
-                    pass
-                self.workspace_dir = ""
-            if self._empty_distfiles_dir:
-                import shutil
-                try:
-                    shutil.rmtree(self._empty_distfiles_dir, ignore_errors=True)
-                except Exception:
-                    pass
-                self._empty_distfiles_dir = ""
+                if self.workspace_dir:
+                    import shutil
+
+                    try:
+                        shutil.rmtree(self.workspace_dir, ignore_errors=True)
+                    except Exception:
+                        pass
+                    self.workspace_dir = ""
+                if self._empty_distfiles_dir:
+                    import shutil
+
+                    try:
+                        shutil.rmtree(self._empty_distfiles_dir, ignore_errors=True)
+                    except Exception:
+                        pass
+                    self._empty_distfiles_dir = ""
         logger.info("Sandbox stopped")

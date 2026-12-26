@@ -276,9 +276,11 @@ async def run_ctco_coordinator(
     store = WebUIStore()
     brain_cfg = load_brain_config(store)
     if coordinator_model and coordinator_model.strip():
-        brain_cfg = BrainConfig.model_validate(
-            {**brain_cfg.model_dump(), "model": coordinator_model.strip()}
-        )
+        cm = coordinator_model.strip()
+        if "/" in cm:
+            cm = cm.split("/", 1)[1]
+        brain_cfg = BrainConfig.model_validate({**brain_cfg.model_dump(), "model": cm})
+    deps.coordinator_model_spec = f"{brain_cfg.provider}/{brain_cfg.model}"
     brain = LLMBrainClient(brain_cfg)
     run_tag = str(getattr(settings, "challenge_run_id", "") or "live")
     archive_path = Path(".runtime") / "transcripts" / f"ctco_coord_{run_tag}.jsonl"
@@ -299,8 +301,11 @@ async def run_ctco_coordinator(
     async def _exec_coord_tool(name: str, arguments: dict[str, Any], _call_id: str) -> str:
         return await _dispatch_tool(deps, name, arguments)
 
+    from backend.agents.coordinator_loop import CoordinatorTurnError
+
     async def send_turn(message: str) -> None:
         history.append({"role": "user", "content": message})
+        turn_error = ""
         async for ev in runtime.run_stream(
             system_prompt=CTCO_COORDINATOR_PROMPT,
             messages=history,
@@ -309,8 +314,20 @@ async def run_ctco_coordinator(
             reasoning_effort="medium",
             max_steps=24,
         ):
-            if ev["event"] == "error":
-                logger.error("CTCO coordinator brain error: %s", ev["data"].get("message"))
+            if ev["event"] == "usage_update":
+                u = ev["data"]
+                cost_tracker.record_tokens(
+                    "coordinator",
+                    brain_cfg.model,
+                    input_tokens=int(u.get("step_prompt_tokens") or 0),
+                    output_tokens=int(u.get("step_completion_tokens") or 0),
+                    cache_read_tokens=int(u.get("step_cached_prompt_tokens") or 0),
+                    provider_spec=brain_cfg.provider,
+                    duration_seconds=float(u.get("latency_ms") or 0) / 1000.0,
+                )
+            elif ev["event"] == "error":
+                turn_error = str(ev["data"].get("message") or "CTCO coordinator brain error")
+                logger.error("CTCO coordinator brain error: %s", turn_error)
             elif ev["event"] == "compacted":
                 logger.info(
                     "[CTCO Coordinator] Auto-compacted context (archive=%s)",
@@ -318,8 +335,12 @@ async def run_ctco_coordinator(
                 )
             elif ev["event"] == "_done":
                 res = ev["data"]
+                if res.raw_error and not turn_error:
+                    turn_error = str(res.raw_error)
                 if res.content:
                     logger.info("[CTCO Coordinator] %s", res.content[:500])
+        if turn_error:
+            raise CoordinatorTurnError(turn_error)
 
     event_loop_started = False
     try:

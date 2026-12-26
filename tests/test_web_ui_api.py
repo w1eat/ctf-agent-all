@@ -82,11 +82,11 @@ def test_health_brain_settings_and_memories(tmp_path: Path) -> None:
     assert raw_secret not in json.dumps(cfg)
     assert "••••" in cfg["api_key_masked"]
 
-    # Settings update (including step budgets & auto-compaction threshold) and reset
+    # Settings update (including new collaboration modes, step budgets & auto-compaction threshold) and reset
     r = client.put(
         "/api/settings",
         json={
-            "agent_mode": "team",
+            "agent_mode": "swarm_race",
             "reasoning_effort": "high",
             "max_steps_standard": 300,
             "max_steps_team_recon": 8,
@@ -95,7 +95,7 @@ def test_health_brain_settings_and_memories(tmp_path: Path) -> None:
         },
     )
     assert r.status_code == 200
-    assert r.json()["settings"]["agent_mode"] == "team"
+    assert r.json()["settings"]["agent_mode"] == "swarm_race"
     assert r.json()["settings"]["reasoning_effort"] == "high"
     assert r.json()["settings"]["max_steps_standard"] == 300
     assert r.json()["settings"]["max_steps_team_recon"] == 8
@@ -104,7 +104,7 @@ def test_health_brain_settings_and_memories(tmp_path: Path) -> None:
 
     r = client.post("/api/settings/reset")
     assert r.status_code == 200
-    assert r.json()["settings"]["agent_mode"] == "standard"
+    assert r.json()["settings"]["agent_mode"] == "auto"
 
     # Memories CRUD
     r = client.post("/api/memories", json={"content": "优先用 deepseek 探测", "category": "strategy"})
@@ -567,17 +567,38 @@ def test_parallel_mode_concurrent_execution(tmp_path: Path) -> None:
             "model": "mock-gpt",
         },
     )
-    client.put("/api/settings", json={"agent_mode": "parallel", "approval_policy": "auto_safe"})
+    client.put("/api/settings", json={"agent_mode": "swarm_race", "approval_policy": "auto_safe"})
 
-    thr = client.post("/api/chat/threads", json={"title": "Parallel Test"}).json()
-    resp = client.post(f"/api/chat/threads/{thr['id']}/chat", json={"message": "并发巡检"})
+    thr = client.post("/api/chat/threads", json={"title": "Swarm Race Test"}).json()
+    resp = client.post(f"/api/chat/threads/{thr['id']}/chat", json={"message": "启动多路攻坚"})
     assert resp.status_code == 200
-    assert "并发巡检 #" in resp.text
     assert "event: assistant_message" in resp.text
     assert "event: done" in resp.text
     exported = client.get(f"/api/chat/threads/{thr['id']}/export-md").json()
     assert "# CTCO 协调作战与操作记录" in exported["markdown"]
     assert "CTCO 主协调器" in exported["markdown"]
+
+    # Also verify Plan & Review mode enforces read-only tool schema boundary
+    seen_tools_in_plan: list[list[str]] = []
+
+    def _mock_plan(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_tools_in_plan.append([t["function"]["name"] for t in (body.get("tools") or [])])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "规划方案就绪。"}}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+            },
+        )
+
+    app_plan = create_app(store=store, repo_root=ws, transport=httpx.MockTransport(_mock_plan))
+    c_plan = TestClient(app_plan)
+    c_plan.put("/api/settings", json={"agent_mode": "plan"})
+    r_plan = c_plan.post(f"/api/chat/threads/{thr['id']}/chat", json={"message": "分析攻击面"})
+    assert r_plan.status_code == 200
+    assert seen_tools_in_plan and "start_solve_job" not in seen_tools_in_plan[0] and "run_shell" not in seen_tools_in_plan[0]
+    assert "search_knowledge" in seen_tools_in_plan[0]
 
 
 def test_delete_readonly_challenge_and_operator_reviewed_draft_approval(tmp_path: Path) -> None:
@@ -1643,7 +1664,9 @@ def test_task_board_hooks_and_anthropic_cache_control(tmp_path: Path) -> None:
         )
     )
     assert ant_resp.raw_error is None
-    assert ant_resp.usage["cache_hit_pct"] == 80.0
+    # Anthropic total prompt tokens = input_tokens(1000) + cache_read(800) + cache_creation(100) = 1900 -> 800/1900 = 42.1%
+    assert ant_resp.usage["prompt_tokens"] == 1900
+    assert ant_resp.usage["cache_hit_pct"] == 42.1
     assert ant_resp.usage["cached_prompt_tokens"] == 800
     assert ant_seen[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert ant_seen[0]["tools"][-1]["cache_control"] == {"type": "ephemeral"}
@@ -1804,7 +1827,7 @@ def test_subagent_auto_push_anti_duplication_and_verify_schema(tmp_path: Path) -
     )
     jm = SolveJobManager(store=store, repo_root=ws)
 
-    # 1. LiveSolveJob captures flag from solver_finish event and triggers on_flag callback
+    # 1. LiveSolveJob deduplicates repeated flag formats & skips bare header lines
     seen_flags: list[str] = []
     live = LiveSolveJob(
         {"run_id": "run_live_flag", "thread_id": "thr_sync_1", "challenge": "challenges/c-03"},
@@ -1814,8 +1837,23 @@ def test_subagent_auto_push_anti_duplication_and_verify_schema(tmp_path: Path) -
         "solver_event",
         {"event": "solver_finish", "data": {"status": "candidate_found", "flag": "flag{push_worked_99}"}},
     )
-    assert any("flag{push_worked_99}" in f for f in live.flags_detected)
-    assert len(seen_flags) == 1
+    live.emit(
+        "log",
+        {"line": "[18:16:07] INFO [c-03] Flag found by deepseek: flag{push_worked_99}"},
+    )
+    live.emit(
+        "log",
+        {"line": "FLAG LOCALLY VERIFIED (platform not confirmed):"},
+    )
+    assert live.flags_detected == ["flag{push_worked_99}"]
+    assert seen_flags == ["flag{push_worked_99}"]
+
+    # 1b. PreToolUse blocks shell Start-Sleep / sleep and redirects to wait_for_solve_jobs
+    hooks_sleep = CoordinatorHooks(store=store, job_manager=jm, thread_id="thr_sync_1", enable_auto_rag=False)
+    ok_sl, msg_sl, _ = asyncio.run(hooks_sleep.pre_tool_use("run_shell", {"command": "Start-Sleep -Seconds 90"}))
+    assert ok_sl is False and "wait_for_solve_jobs" in (msg_sl or "")
+    ok_sl2, msg_sl2, _ = asyncio.run(hooks_sleep.pre_tool_use("run_shell", {"command": "sleep 60"}))
+    assert ok_sl2 is False and "wait_for_solve_jobs" in (msg_sl2 or "")
 
     # 2. CoordinatorHooks surfaces finished/flagged solver jobs immediately & fires anti-duplication pulse
     thr = store.create_chat_thread(thread_id="thr_sync_1", title="Synergy", agent_id="ctco")
@@ -1906,16 +1944,257 @@ def test_subagent_auto_push_anti_duplication_and_verify_schema(tmp_path: Path) -
     for key in ("observed", "location", "source", "delivery"):
         assert key in desc_blob
 
-    # 5. Stopping main chat thread cascades to stop active SolveJobs owned by that thread
-    stopped_calls: list[str] = []
+    # 5. Stopping main chat thread cascades to stop active SolveJobs owned by that thread (non-blocking)
+    stopped_calls: list[tuple[str, bool]] = []
 
-    async def _fake_stop_job(rid: str) -> dict:
-        stopped_calls.append(rid)
+    async def _fake_stop_job(rid: str, *, wait_exit: bool = True) -> dict:
+        stopped_calls.append((rid, wait_exit))
         return {"ok": True, "run_id": rid, "status": "stopping"}
 
     jm.stop_job = _fake_stop_job  # type: ignore[method-assign]
     stopped = asyncio.run(jm.stop_thread_jobs(thr["id"]))
-    assert "run_active_09" in stopped and "run_active_09" in stopped_calls
+    assert "run_active_09" in stopped and ("run_active_09", False) in stopped_calls
+
+    # 6. wait_for_jobs wakes up immediately (< 1s) when a solver event arrives instead of waiting 60s
+    async def _test_reactive_wait() -> dict:
+        async def _trigger_soon() -> None:
+            await asyncio.sleep(0.05)
+            jm._notify_job_event(
+                "flag_detected",
+                {"run_id": "run_active_09", "thread_id": thr["id"], "challenge": "challenges/c-09"},
+            )
+
+        t = asyncio.create_task(_trigger_soon())
+        res = await jm.wait_for_jobs(thread_id=thr["id"], timeout_sec=30.0)
+        await t
+        return res
+
+    wait_res = asyncio.run(_test_reactive_wait())
+    assert wait_res["woken_by"] == "job_event"
+    assert wait_res["elapsed_sec"] < 2.0
+
+
+def test_non_blocking_stop_and_shell_cancel(tmp_path: Path) -> None:
+    """Verify stop requests never block HTTP and active run_shell aborts immediately on cancel."""
+    import asyncio
+    import sys
+    import time
+
+    from backend.web.job_manager import LiveSolveJob, SolveJobManager
+    from backend.web.store import WebUIStore
+    from backend.web.tools import execute_shell_command
+
+    store = WebUIStore(tmp_path / "webui.sqlite3")
+    jm = SolveJobManager(store, repo_root=tmp_path)
+
+    # 1. execute_shell_command cancels a long-running Python subprocess immediately when cancel_event fires
+    async def _run_cancel_shell() -> tuple[dict, float]:
+        ev = asyncio.Event()
+
+        async def _cancel_soon() -> None:
+            await asyncio.sleep(0.2)
+            ev.set()
+
+        t0 = time.monotonic()
+        trigger = asyncio.create_task(_cancel_soon())
+        cmd = f'& "{sys.executable}" -c "import time; time.sleep(20)"' if sys.platform == "win32" else f'"{sys.executable}" -c "import time; time.sleep(20)"'
+        res = await execute_shell_command(store, tmp_path, {"command": cmd, "timeout_sec": 30}, cancel_event=ev)
+        await trigger
+        return res, time.monotonic() - t0
+
+    shell_res, elapsed_shell = asyncio.run(_run_cancel_shell())
+    assert shell_res["cancelled"] is True
+    assert shell_res["exit_code"] == -1
+    assert elapsed_shell < 5.0
+
+    # 2. stop_job(wait_exit=False) returns immediately without blocking on subprocess exit
+    async def _run_nonblocking_stop_job() -> tuple[dict, float]:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(20)",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        live = LiveSolveJob(
+            {
+                "run_id": "run_nb_stop",
+                "mode": "single",
+                "status": "running",
+                "thread_id": "thr_nb",
+                "challenge": "challenges/demo",
+            }
+        )
+        live.process = proc
+        jm._jobs["run_nb_stop"] = live
+        t0 = time.monotonic()
+        res = await jm.stop_job("run_nb_stop", wait_exit=False)
+        elapsed = time.monotonic() - t0
+        # Give detached killer a moment to clean up the subprocess cleanly before event loop closes
+        await asyncio.sleep(0.6)
+        if proc.returncode is None:
+            await jm._force_kill_tree(proc)
+        return res, elapsed
+
+    stop_res, elapsed_stop = asyncio.run(_run_nonblocking_stop_job())
+    assert stop_res["ok"] is True
+    assert stop_res["status"] == "stopping"
+    assert elapsed_stop < 0.5
+
+
+def test_audit_hardening_guidance_modes_and_doctor(tmp_path: Path) -> None:
+    """Verify full-stack audit fixes: guidance inbox, solver alerts, zero-tool agents, Gemini schema, doctor, and modes."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.testclient import TestClient
+
+    from backend.agents.unified_solver import UnifiedSolver
+    from backend.prompts import ChallengeMeta
+    from backend.web.agent_registry import validate_and_save_agent
+    from backend.web.app import create_app
+    from backend.web.job_manager import LiveSolveJob, SolveJobManager
+    from backend.web.llm_brain import (
+        BrainConfig,
+        LLMBrainClient,
+        _sanitize_gemini_schema,
+        estimate_cost_usd,
+        get_context_window,
+        save_brain_config,
+    )
+    from backend.web.store import WebUIStore
+
+    # 1. Gemini schema sanitization strips additionalProperties & empty required
+    cleaned_schema = _sanitize_gemini_schema(
+        {
+            "type": "object",
+            "properties": {"q": {"type": "string", "default": "a"}},
+            "required": ["q"],
+            "additionalProperties": False,
+        }
+    )
+    assert "additionalProperties" not in cleaned_schema
+    assert "default" not in cleaned_schema["properties"]["q"]
+
+    # 2. Longest-key context window & pricing lookup (gpt-5.4-mini != gpt-5.4)
+    assert get_context_window("gpt-5.4-mini") == 400000
+    assert get_context_window("gpt-5.4") == 1000000
+    assert estimate_cost_usd("gpt-4o-mini", 1_000_000, 0) < estimate_cost_usd("gpt-4o", 1_000_000, 0)
+
+    # 3. Anthropic usage total prompt tokens sums input + cache_read + cache_creation
+    ant_client = LLMBrainClient(
+        BrainConfig(provider="anthropic", protocol="anthropic", base_url="https://api.anthropic.com/v1", model="claude-sonnet-4-20250514", api_key="k")
+    )
+    ant_usage = ant_client._finalize_usage(
+        {"input_tokens": 100, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 900, "output_tokens": 200},
+        "sys",
+        [],
+        "ok",
+        "",
+    )
+    assert ant_usage["prompt_tokens"] == 10000
+    assert ant_usage["cache_hit_pct"] == 90.0
+
+    # 4. Zero-tool custom agent saves [] without re-enabling dangerous tools; masked key does not overwrite secret
+    store = WebUIStore(tmp_path / "webui.sqlite3")
+    saved_zero = validate_and_save_agent(
+        store,
+        {
+            "id": "chat-only",
+            "name": "Chat Only",
+            "tool_groups": [],
+            "api_key_override": "sk-real-secret-12345",
+        },
+    )
+    assert saved_zero["tool_groups"] == []
+    saved_again = validate_and_save_agent(
+        store,
+        {
+            "id": "chat-only",
+            "name": "Chat Only",
+            "tool_groups": [],
+            "api_key_override": "sk-r••••2345",
+        },
+    )
+    assert saved_again["api_key_override"] == "sk-real-secret-12345"
+
+    # 5. Switching brain provider clears previous provider's saved API key instead of leaking it
+    save_brain_config(
+        store,
+        {"provider": "deepseek", "protocol": "openai_compat", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-ds-secret"},
+    )
+    switched = save_brain_config(
+        store,
+        {"provider": "anthropic", "protocol": "anthropic", "base_url": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-20250514"},
+    )
+    assert switched.api_key == ""
+
+    # 6. Mid-run Coordinator -> Solver guidance inbox & arbitrary flag prefix detection
+    jm = SolveJobManager(store, repo_root=tmp_path)
+    alerts_seen: list[dict] = []
+    jm.set_job_event_callback(lambda kind, payload: alerts_seen.append({"kind": kind, **payload}))
+    live = LiveSolveJob(
+        {"run_id": "run_guide_1", "mode": "single", "status": "running", "thread_id": "thr_g", "challenge": "challenges/web1"},
+        on_flag=lambda j, fl: jm._notify_job_event("flag_detected", {"run_id": j.run_id, "latest_flag": fl}),
+        on_alert=lambda j, al: jm._notify_job_event("solver_alert", {"run_id": j.run_id, "alert": al}),
+    )
+    jm._jobs["run_guide_1"] = live
+    live.emit("solver_event", {"event": "flag_confirmed", "data": {"flag": "CISCN{non_standard_prefix_ok}"}})
+    assert "CISCN{non_standard_prefix_ok}" in live.flags_detected
+    g_res = jm.send_solver_guidance("run_guide_1", "优先测 /api/import XXE", sender="coordinator")
+    assert g_res["ok"] is True
+
+    # Verify UnifiedSolver reads guidance inbox cleanly
+    ch_dir = tmp_path / "challenges" / "web1"
+    ch_dir.mkdir(parents=True)
+    (ch_dir / "metadata.yml").write_text("name: web1\ncategory: web\nconnection_info: http://127.0.0.1:80\n", encoding="utf-8")
+    solver = UnifiedSolver(
+        model_spec="deepseek/deepseek-chat",
+        challenge_dir=str(ch_dir),
+        meta=ChallengeMeta(name="web1", category="web", connection_info="http://127.0.0.1:80"),
+        settings=SimpleNamespace(challenge_run_id="run_guide_1", sandbox_image="ctf-sandbox"),  # type: ignore[arg-type]
+        platform=SimpleNamespace(),  # type: ignore[arg-type]
+        cost_tracker=SimpleNamespace(),  # type: ignore[arg-type]
+        sandbox=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    solver._guidance_inbox_path = tmp_path / ".runtime" / "solver_guidance" / "run_guide_1.jsonl"
+    drained = solver._drain_coordinator_guidance()
+    assert len(drained) == 1 and "XXE" in drained[0]["message"]
+    assert solver._drain_coordinator_guidance() == []
+
+    # 7. Forking a thread does NOT transfer ownership of parent thread's solve_jobs
+    parent_thr = store.create_chat_thread(thread_id="thr_parent", title="Parent")
+    store.upsert_solve_job(
+        {"run_id": "run_parent_owned", "thread_id": parent_thr["id"], "mode": "single", "challenge": "challenges/web1", "status": "running"}
+    )
+    store.upsert_board_item(thread_id=parent_thr["id"], challenge_name="web1", status="solving", solver_run_id="run_parent_owned")
+    forked = store.fork_chat_thread(source_thread_id=parent_thr["id"], new_thread_id="thr_forked")
+    assert forked is not None
+    assert "run_parent_owned" not in store.list_thread_linked_run_ids(forked["id"])
+
+    # 8. Zero-token /api/doctor endpoint & new 3 collaboration modes
+    app = create_app(repo_root=tmp_path, store=store)
+    with TestClient(app) as client:
+        doc = client.get("/api/doctor")
+        assert doc.status_code == 200
+        djson = doc.json()
+        assert djson["token_cost"] == 0
+        assert len(djson["checks"]) >= 5
+
+        s_resp = client.put("/api/settings", json={"agent_mode": "swarm_race", "auto_escalate_stall_steps": 25})
+        assert s_resp.status_code == 200
+        assert s_resp.json()["settings"]["agent_mode"] == "swarm_race"
+        assert s_resp.json()["settings"]["auto_escalate_stall_steps"] == 25
+
+        # Invalid settings return 400 (not 500)
+        bad_s = client.put("/api/settings", json={"max_steps_standard": 1})
+        assert bad_s.status_code == 400
+        # Knowledge search always returns dict with `results` list
+        ks = client.get("/api/knowledge/search?q=sql")
+        assert ks.status_code == 200 and isinstance(ks.json().get("results"), list)
+        # Ensure asyncio is referenced cleanly
+        assert asyncio is not None
+
 
 
 

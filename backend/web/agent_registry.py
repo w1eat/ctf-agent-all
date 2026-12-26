@@ -40,7 +40,9 @@ ALL_TOOL_GROUPS: dict[str, dict[str, Any]] = {
             "create_local_challenge",
             "start_solve_job",
             "list_solve_jobs",
+            "wait_for_solve_jobs",
             "get_solve_job_logs",
+            "guide_solve_job",
             "send_coordinator_message",
             "confirm_platform_login",
             "stop_solve_job",
@@ -255,13 +257,19 @@ def validate_and_save_agent(store: WebUIStore, payload: dict[str, Any]) -> dict[
     raw_id = str(payload.get("id") or "").strip().lower()
     if not raw_id or not _VALID_ID_RE.fullmatch(raw_id):
         raise ValueError("Agent ID 须为小写字母/数字开头，仅含 a-z、0-9、-、_，长度 1~40")
-    groups = [g for g in (payload.get("tool_groups") or DEFAULT_ALL_GROUPS) if g in ALL_TOOL_GROUPS]
+    raw_groups = payload.get("tool_groups")
+    if raw_groups is None:
+        raw_groups = DEFAULT_ALL_GROUPS
+    groups = [g for g in raw_groups if g in ALL_TOOL_GROUPS]
     raw_engine = str(payload.get("engine") or "ctco")
     engine_val: Literal["ctco", "claude", "codex"] = (
         "claude" if raw_engine == "claude" else ("codex" if raw_engine == "codex" else "ctco")
     )
     raw_proto = str(payload.get("protocol_override") or "").strip()
     proto_val = raw_proto if raw_proto in {"", "openai_compat", "anthropic", "gemini"} else ""
+    raw_key_ov = str(payload.get("api_key_override") or "").strip()
+    if "••••" in raw_key_ov:
+        raw_key_ov = ""
     profile = AgentProfile(
         id=raw_id,
         name=str(payload.get("name") or raw_id).strip(),
@@ -271,7 +279,7 @@ def validate_and_save_agent(store: WebUIStore, payload: dict[str, Any]) -> dict[
         protocol_override=proto_val,
         model_override=str(payload.get("model_override") or "").strip(),
         base_url_override=str(payload.get("base_url_override") or "").strip(),
-        api_key_override=str(payload.get("api_key_override") or "").strip(),
+        api_key_override=raw_key_ov,
         api_key_env_override=str(payload.get("api_key_env_override") or "").strip(),
         reasoning_effort=str(payload.get("reasoning_effort") or "").strip(),
         system_prompt=str(payload.get("system_prompt") or "").strip(),

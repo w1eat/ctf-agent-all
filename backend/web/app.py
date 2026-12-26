@@ -43,6 +43,7 @@ from backend.web.llm_brain import (
     save_brain_config,
 )
 from backend.web.runtime_settings import (
+    COLLABORATION_MODES,
     EFFORT_PRESETS,
     EXPERT_DOMAIN_PROMPTS,
     load_runtime_settings,
@@ -128,15 +129,43 @@ def create_app(
             run = chat_run_mgr.get_active_run(tid)
             if not run:
                 continue
+            board_items = ledger.list_board_items(tid)
+            run.publish("board_updated", {"thread_id": tid, "items": board_items})
             if kind == "flag_detected":
+                latest_flag = str(payload.get("latest_flag") or (flags[-1] if flags else ""))
                 msg = (
-                    f"求解器子代理 `{rid}`（题目 `{ch}`）已检测到候选/验证 Flag："
-                    f"{' | '.join(flags[-2:])}。"
+                    f"求解器子代理 `{rid}`（题目 `{ch}`）已拿到 Flag：`{latest_flag}`。"
                     f"请立即调用 `get_solve_job_logs(run_id=\"{rid}\")` 核实详情并提交 Flag、释放该题靶机，不要再手动重复探测该题！"
                 )
+            elif kind == "solver_alert":
+                raw_alert = payload.get("alert")
+                alert: dict[str, Any] = raw_alert if isinstance(raw_alert, dict) else {}
+                reason = str(alert.get("reason") or "求解器出现卡顿/异常")
+                step_n = alert.get("step", "?")
+                elapsed_s = alert.get("elapsed_sec", "?")
+                suggest_esc = bool(alert.get("suggest_escalate"))
+                action_hint = (
+                    f"该题已长时未解或陷入瓶颈！请立即执行【规划审阅 + 难题多路攻坚】升级流程："
+                    f"(1) 调用 `get_solve_job_logs(run_id=\"{rid}\")` + `search_knowledge` 复盘已有线索与排除项，输出简短的【复盘与攻击面规划】；"
+                    f"(2) 若只需方向纠偏，直接 `guide_solve_job(run_id=\"{rid}\", guidance=...)`；"
+                    f"(3) 若单路确已卡死，停止当前低效单路并调用 `start_solve_job(mode=\"single\", challenge=\"{ch}\", models=[...2~3个不同模型或思路...])` 启动多路 Swarm Race 并发攻坚！"
+                    if suggest_esc
+                    else f"请调用 `get_solve_job_logs(run_id=\"{rid}\")` 诊断问题：若是方向跑偏或格式报错，请直接调用 `guide_solve_job(run_id=\"{rid}\", guidance=...)` 实时纠偏（无需杀进程）；若是靶机 502/超时，请核查或重启靶机后通知它。"
+                )
+                msg = (
+                    f"⚠️ 求解器子代理 `{rid}`（题目 `{ch}`，第 {step_n} 步 / {elapsed_s}s）发出异常/卡点预警：{reason}\n"
+                    f"{action_hint}"
+                )
             else:
+                # Suppress redundant "please submit" push if we already pushed this run's flag or board is already solved/submitted
+                board_done = any(
+                    b.get("solver_run_id") == rid and (b.get("status") == "solved" or b.get("submitted"))
+                    for b in board_items
+                )
+                if status == "completed" and (payload.get("already_notified_flags") or board_done):
+                    continue
                 detail = (
-                    f"检测到 Flag: {' | '.join(flags[-2:])}，请立即核实提交并关闭释放该题靶机、开下一道新题！"
+                    f"检测到 Flag: `{flags[-1]}`，请立即核实提交并关闭释放该题靶机、开下一道新题！"
                     if flags
                     else (
                         f"异常结束（{fatal[:160]}），请检查日志并决定重试或切换策略。"
@@ -145,7 +174,7 @@ def create_app(
                     )
                 )
                 msg = f"求解器子代理 `{rid}`（题目 `{ch}`）已结束，状态=`{status}`。{detail}"
-            run.steer_queue.put_nowait(
+            run.enqueue_steer(
                 {
                     "id": new_id("sys"),
                     "is_system_event": True,
@@ -154,7 +183,6 @@ def create_app(
                     "content": msg,
                 }
             )
-            run.publish("board_updated", {"thread_id": tid, "items": ledger.list_board_items(tid)})
 
     job_mgr.set_job_event_callback(_on_solve_job_event)
 
@@ -185,7 +213,7 @@ def create_app(
                     "writeups_count": sum(1 for c in challenges if c.get("has_writeup")),
                     "active_jobs": sum(1 for j in jobs if j.get("running")),
                     "solver_mcp_servers": list((mcp_info.get("servers") or {}).keys()),
-                    "inbox_drafts": len(list_inbox_drafts()),
+                    "inbox_drafts": len(await asyncio.to_thread(list_inbox_drafts)),
                 },
             }
         )
@@ -201,22 +229,42 @@ def create_app(
 
     async def update_brain(req: Request) -> JSONResponse:
         body = await _json_body(req)
-        cfg = save_brain_config(ledger, body)
-        return JSONResponse({"ok": True, "config": cfg.masked_view()})
+        try:
+            cfg = save_brain_config(ledger, body)
+            return JSONResponse({"ok": True, "config": cfg.masked_view()})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def test_brain(req: Request) -> JSONResponse:
         body = await _json_body(req)
-        current = load_brain_config(ledger)
-        merged = current.model_dump()
-        for k, v in body.items():
-            if k == "api_key":
-                if v is not None and str(v).strip():
-                    merged["api_key"] = str(v).strip()
-            elif k == "clear_api_key" and v:
+        try:
+            current = load_brain_config(ledger)
+            merged = current.model_dump()
+            new_provider = str(body.get("provider") or merged.get("provider") or "")
+            new_base = str(body.get("base_url") or merged.get("base_url") or "")
+            provider_changed = (
+                new_provider != current.provider
+                or new_base.rstrip("/") != current.base_url.rstrip("/")
+            )
+            explicit_key = body.get("api_key")
+            has_explicit_key = (
+                explicit_key is not None
+                and str(explicit_key).strip() != ""
+                and "••••" not in str(explicit_key)
+            )
+            if provider_changed and not has_explicit_key:
                 merged["api_key"] = ""
-            elif k in merged and v is not None:
-                merged[k] = v
-        cfg = BrainConfig.model_validate(merged)
+            for k, v in body.items():
+                if k == "api_key":
+                    if has_explicit_key:
+                        merged["api_key"] = str(v).strip()
+                elif k == "clear_api_key" and v:
+                    merged["api_key"] = ""
+                elif k in merged and v is not None:
+                    merged[k] = v
+            cfg = BrainConfig.model_validate(merged)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         res = await LLMBrainClient(cfg, transport=transport).test_connection()
         return JSONResponse(res)
 
@@ -231,14 +279,18 @@ def create_app(
                 "settings": load_runtime_settings(ledger).model_dump(),
                 "effort_presets": EFFORT_PRESETS,
                 "expert_domains": EXPERT_DOMAIN_PROMPTS,
+                "collaboration_modes": COLLABORATION_MODES,
                 "available_solver_models": DEFAULT_MODELS,
             }
         )
 
     async def update_settings(req: Request) -> JSONResponse:
         body = await _json_body(req)
-        cfg = save_runtime_settings(ledger, body)
-        return JSONResponse({"ok": True, "settings": cfg.model_dump()})
+        try:
+            cfg = save_runtime_settings(ledger, body)
+            return JSONResponse({"ok": True, "settings": cfg.model_dump()})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def reset_settings_ep(_req: Request) -> JSONResponse:
         cfg = reset_runtime_settings(ledger)
@@ -329,7 +381,7 @@ def create_app(
 
     async def delete_chat_thread(req: Request) -> JSONResponse:
         tid = req.path_params["thread_id"]
-        chat_run_mgr.stop_run(tid)
+        await chat_run_mgr.stop_and_discard_thread(tid, timeout=2.0)
         cleaned_jobs = await job_mgr.cleanup_thread_jobs(tid)
         if not ledger.delete_chat_thread(tid):
             return JSONResponse({"error": "Chat thread not found"}, status_code=404)
@@ -348,7 +400,7 @@ def create_app(
     async def stop_chat_turn(req: Request) -> JSONResponse:
         tid = req.path_params["thread_id"]
         was_running = chat_run_mgr.stop_run(tid)
-        stopped_jobs = await job_mgr.stop_thread_jobs(tid)
+        stopped_jobs = await job_mgr.stop_thread_jobs(tid, wait_exit=False)
         return JSONResponse(
             {
                 "ok": True,
@@ -374,7 +426,7 @@ def create_app(
             content=msg_text,
             metadata={"steered_mid_run": True},
         )
-        run.steer_queue.put_nowait(saved)
+        run.enqueue_steer(saved)
         return JSONResponse({"ok": True, "running": True, "queued": True, "message": saved})
 
     async def review_chat_tool(req: Request) -> JSONResponse:
@@ -405,6 +457,11 @@ def create_app(
 
     async def compact_chat_thread(req: Request) -> JSONResponse:
         tid = req.path_params["thread_id"]
+        if chat_run_mgr.get_active_run(tid):
+            return JSONResponse(
+                {"ok": False, "error": "当前对话正在执行中，请先停止后再压缩上下文"},
+                status_code=409,
+            )
         return JSONResponse(await chat_agent.compact_thread(tid))
 
     async def fork_chat_thread(req: Request) -> JSONResponse:
@@ -421,6 +478,11 @@ def create_app(
 
     async def rewind_chat_thread(req: Request) -> JSONResponse:
         tid = req.path_params["thread_id"]
+        if chat_run_mgr.get_active_run(tid):
+            return JSONResponse(
+                {"ok": False, "error": "当前对话正在执行中，请先停止后再回退重跑"},
+                status_code=409,
+            )
         body = await _json_body(req)
         res = ledger.rewind_chat_thread(
             thread_id=tid, from_message_id=str(body.get("from_message_id") or "")
@@ -495,6 +557,8 @@ def create_app(
 
     async def upsert_thread_board_ep(req: Request) -> JSONResponse:
         tid = req.path_params["thread_id"]
+        if not ledger.get_chat_thread(tid):
+            return JSONResponse({"ok": False, "error": "Chat thread not found"}, status_code=404)
         body = await _json_body(req)
         try:
             item = ledger.upsert_board_item(
@@ -508,25 +572,24 @@ def create_app(
                 submitted=bool(body["submitted"]) if body.get("submitted") is not None else None,
                 notes=str(body["notes"]) if body.get("notes") is not None else None,
             )
-            return JSONResponse({"ok": True, "item": item, "items": ledger.list_board_items(tid)})
-        except ValueError as exc:
+            return JSONResponse({"ok": True, "item": item, "items": _enriched_board_items(tid)})
+        except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     async def delete_thread_board_ep(req: Request) -> JSONResponse:
         tid = req.path_params["thread_id"]
         cname = req.path_params["challenge_name"]
         deleted = ledger.delete_board_item(tid, cname)
-        return JSONResponse({"ok": deleted, "items": ledger.list_board_items(tid)})
+        return JSONResponse({"ok": deleted, "items": _enriched_board_items(tid)})
 
     async def get_job_structured_ep(req: Request) -> JSONResponse:
         rid = req.path_params["run_id"]
-        limit = max(10, min(int(req.query_params.get("limit", "120")), 400))
-        return JSONResponse(
-            {
-                "run_id": rid,
-                "events": job_mgr.read_structured_solver_events(rid, limit=limit),
-            }
-        )
+        try:
+            limit = max(10, min(int(req.query_params.get("limit", "120")), 400))
+        except ValueError:
+            return JSONResponse({"error": "invalid limit"}, status_code=400)
+        events = await asyncio.to_thread(job_mgr.read_structured_solver_events, rid, limit)
+        return JSONResponse({"run_id": rid, "events": events})
 
     async def chat_stream(req: Request) -> StreamingResponse:
         tid = req.path_params["thread_id"]
@@ -541,6 +604,7 @@ def create_app(
                 images=body.get("images") or [],
                 cancel_event=r.cancel_event,
                 steer_queue=r.steer_queue,
+                steer_event=r.steer_notify_event,
                 approval_broker=r.approval_broker,
                 settings_override=body.get("settings_override"),
             ),
@@ -671,8 +735,21 @@ def create_app(
 
     async def delete_challenge_ep(req: Request) -> JSONResponse:
         name = req.path_params["name"]
+        # Stop any active solve jobs targeting this challenge before deleting its bind-mounted folder
+        norm_name = name.strip().replace("\\", "/")
+        for j in job_mgr.list_jobs(limit=50):
+            if not j.get("running"):
+                continue
+            j_ch = str(j.get("challenge") or "").replace("\\", "/")
+            if j_ch == norm_name or j_ch.endswith(f"/{norm_name}") or Path(j_ch).name == Path(norm_name).name:
+                await job_mgr.stop_job(str(j["run_id"]), wait_exit=True)
         try:
             res = await asyncio.to_thread(delete_challenge_package, _challenges_root(), name)
+            # Clear stale thread challenge_name bindings
+            for thr in ledger.list_chat_threads(limit=200):
+                tch = str(thr.get("challenge_name") or "").replace("\\", "/")
+                if tch and (tch == norm_name or Path(tch).name == Path(norm_name).name):
+                    ledger.update_chat_thread(thr["id"], challenge_name=None, update_challenge=True)
             return JSONResponse(res)
         except FileNotFoundError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -682,11 +759,15 @@ def create_app(
     # --- Solve Jobs (Live ctf-solve Runs) ---
     async def list_jobs_ep(req: Request) -> JSONResponse:
         tid = req.query_params.get("thread_id", "").strip() or None
+        hist_runs, traces = await asyncio.gather(
+            asyncio.to_thread(job_mgr.list_historical_state_runs, 20),
+            asyncio.to_thread(inspect_recent_traces, root, 20),
+        )
         return JSONResponse(
             {
                 "jobs": job_mgr.list_jobs(limit=50, thread_id=tid),
-                "historical_runs": job_mgr.list_historical_state_runs(limit=20),
-                "recent_traces": await asyncio.to_thread(inspect_recent_traces, root, 20),
+                "historical_runs": hist_runs,
+                "recent_traces": traces,
             }
         )
 
@@ -704,6 +785,7 @@ def create_app(
     async def start_job_ep(req: Request) -> JSONResponse:
         body = await _json_body(req)
         rt = load_runtime_settings(ledger)
+        env_cfg = load_solver_env_config(ledger)
         try:
             job = await job_mgr.start_job(
                 mode=str(body.get("mode") or "single"),
@@ -725,8 +807,16 @@ def create_app(
                     if body.get("solver_mcp_config") is not None
                     else rt.default_solver_mcp_config
                 ),
-                max_challenges=int(body.get("max_challenges") or rt.default_max_challenges),
-                max_preparations=int(body.get("max_preparations") or 4),
+                max_challenges=int(
+                    body["max_challenges"]
+                    if body.get("max_challenges") is not None
+                    else env_cfg.max_concurrent_challenges
+                ),
+                max_preparations=int(
+                    body["max_preparations"]
+                    if body.get("max_preparations") is not None
+                    else env_cfg.preparation_concurrency
+                ),
                 login=bool(body.get("login", False)),
                 allow_submit=bool(
                     body.get("allow_submit")
@@ -749,15 +839,26 @@ def create_app(
 
     async def stop_job_ep(req: Request) -> JSONResponse:
         run_id = req.path_params["run_id"]
-        return JSONResponse(await job_mgr.stop_job(run_id))
+        return JSONResponse(await job_mgr.stop_job(run_id, wait_exit=False))
 
     async def message_job_ep(req: Request) -> JSONResponse:
         run_id = req.path_params["run_id"]
         body = await _json_body(req)
-        msg_text = str(body.get("message") or "").strip()
+        msg_text = str(body.get("message") or body.get("guidance") or "").strip()
         if not msg_text:
             return JSONResponse({"error": "message is required"}, status_code=400)
+        job = job_mgr.get_job(run_id)
+        if job and job.get("mode") == "single":
+            return JSONResponse(job_mgr.send_solver_guidance(run_id, msg_text, sender="operator"))
         return JSONResponse(await job_mgr.send_operator_message(run_id, msg_text))
+
+    async def guide_job_ep(req: Request) -> JSONResponse:
+        run_id = req.path_params["run_id"]
+        body = await _json_body(req)
+        guidance = str(body.get("guidance") or body.get("message") or "").strip()
+        if not guidance:
+            return JSONResponse({"error": "guidance is required"}, status_code=400)
+        return JSONResponse(job_mgr.send_solver_guidance(run_id, guidance, sender="operator"))
 
     async def confirm_login_job_ep(req: Request) -> JSONResponse:
         run_id = req.path_params["run_id"]
@@ -797,30 +898,42 @@ def create_app(
 
     # --- Knowledge Base ---
     async def knowledge_status_ep(_req: Request) -> JSONResponse:
-        cfg = Settings()
-        return JSONResponse(
-            {
-                "local": LocalKnowledge().status(),
-                "external": ExternalKnowledge(cfg.external_knowledge_dir).status(),
+        def _load() -> dict[str, Any]:
+            cfg = Settings()
+            loc = dict(LocalKnowledge().status())
+            loc["document_count"] = int(loc.get("documents") or 0)
+            ext = dict(ExternalKnowledge(cfg.external_knowledge_dir).status())
+            ext["document_count"] = int(ext.get("documents") or 0)
+            return {
+                "local": loc,
+                "external": ext,
                 "inbox_drafts": list_inbox_drafts(),
                 "local_docs": list_curated_local_docs(),
             }
-        )
+
+        return JSONResponse(await asyncio.to_thread(_load))
 
     async def knowledge_search_ep(req: Request) -> JSONResponse:
         q = req.query_params.get("q", "").strip()
         kind = req.query_params.get("kind", "").strip()
-        limit = max(1, min(int(req.query_params.get("limit", "8")), 20))
+        try:
+            limit = max(1, min(int(req.query_params.get("limit", "8")), 20))
+        except ValueError:
+            return JSONResponse({"error": "invalid limit"}, status_code=400)
         if not q:
-            return JSONResponse({"results": []})
+            return JSONResponse({"results": [], "total": 0})
         svc = build_knowledge_service()
         res = await asyncio.to_thread(svc.search, q, kind=kind, limit=limit)
-        return JSONResponse(res)
+        items = list(res) if isinstance(res, list) else list((res.get("results") or []) if isinstance(res, dict) else [])
+        return JSONResponse({"results": items, "total": len(items)})
 
     async def knowledge_read_ep(req: Request) -> JSONResponse:
         doc_id = req.query_params.get("document_id", "").strip()
-        start = max(1, int(req.query_params.get("start_line", "1")))
-        count = max(1, min(int(req.query_params.get("line_count", "150")), 400))
+        try:
+            start = max(1, int(req.query_params.get("start_line", "1")))
+            count = max(1, min(int(req.query_params.get("line_count", "150")), 400))
+        except ValueError:
+            return JSONResponse({"error": "invalid start_line or line_count"}, status_code=400)
         if not doc_id:
             return JSONResponse({"error": "document_id is required"}, status_code=400)
         svc = build_knowledge_service()
@@ -972,12 +1085,15 @@ def create_app(
 
     async def sandbox_build_ep(req: Request) -> JSONResponse:
         body = await _json_body(req)
-        job = await job_mgr.start_sandbox_build(
-            image=str(body.get("image") or ""),
-            skip_build=bool(body.get("skip_build", False)),
-            min_free_gib=int(body.get("min_free_gib") or 30),
-        )
-        return JSONResponse(job)
+        try:
+            job = await job_mgr.start_sandbox_build(
+                image=str(body.get("image") or ""),
+                skip_build=bool(body.get("skip_build", False)),
+                min_free_gib=int(body.get("min_free_gib") or 30),
+            )
+            return JSONResponse(job)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     # --- Custom Agents & Coordinators Studio (CTCO) ---
     async def list_agents_ep(_req: Request) -> JSONResponse:
@@ -1035,8 +1151,83 @@ def create_app(
             }
         )
 
+    # --- Zero-Token System Doctor (replaces wasteful 3-way LLM readonly inspection) ---
+    async def doctor_ep(_req: Request) -> JSONResponse:
+        def _collect() -> dict[str, Any]:
+            rt = load_runtime_settings(ledger)
+            env_cfg = load_solver_env_config(ledger)
+            brain_v = load_brain_config(ledger).masked_view()
+            challenges = scan_challenges(_challenges_root())
+            mcp_info = inspect_solver_mcp_config(root, rt.default_solver_mcp_config)
+            sandbox_info = inspect_sandbox_status(root, env_cfg.sandbox_image)
+            loc_kb = dict(LocalKnowledge().status())
+            ext_kb = dict(ExternalKnowledge(Settings().external_knowledge_dir).status())
+            inbox = list_inbox_drafts()
+            traces = inspect_recent_traces(root, 10)
+            jobs = job_mgr.list_jobs(limit=20)
+            running_jobs = [j for j in jobs if j.get("running")]
+            checks: list[dict[str, Any]] = [
+                {
+                    "id": "brain",
+                    "name": "大脑模型配置",
+                    "ok": bool(brain_v.get("configured")),
+                    "detail": (
+                        f"{brain_v.get('provider')} · {brain_v.get('model')} ({brain_v.get('protocol')})"
+                        if brain_v.get("configured")
+                        else "未配置 API Key 或 Base URL，请点击右上角「配置大脑模型」"
+                    ),
+                },
+                {
+                    "id": "sandbox",
+                    "name": "Docker 沙箱镜像",
+                    "ok": bool(sandbox_info.get("image_ready")),
+                    "detail": (
+                        f"镜像 {sandbox_info.get('image')} 就绪"
+                        if sandbox_info.get("image_ready")
+                        else str(sandbox_info.get("message") or "Docker 或沙箱镜像未就绪")
+                    ),
+                },
+                {
+                    "id": "challenges",
+                    "name": "本地题库与题解",
+                    "ok": True,
+                    "detail": f"共 {len(challenges)} 道题（已解 {sum(1 for c in challenges if c.get('state') == 'solved')} 道，题解 {sum(1 for c in challenges if c.get('has_writeup'))} 篇）",
+                },
+                {
+                    "id": "knowledge",
+                    "name": "离线知识库",
+                    "ok": bool(loc_kb.get("available") or ext_kb.get("available")),
+                    "detail": f"本地精选 {int(loc_kb.get('documents') or 0)} 篇 · 外部快照 {int(ext_kb.get('documents') or 0)} 篇 · 待审草稿 {len(inbox)} 篇",
+                },
+                {
+                    "id": "mcp",
+                    "name": "Solver MCP 逆向工具链",
+                    "ok": bool(mcp_info.get("configured")),
+                    "detail": (
+                        f"已配置 {len(mcp_info.get('servers') or {})} 个服务: {', '.join((mcp_info.get('servers') or {}).keys())}"
+                        if mcp_info.get("configured")
+                        else "未配置外部 MCP（不影响常规 Web/Pwn/Crypto 求解）"
+                    ),
+                },
+                {
+                    "id": "jobs",
+                    "name": "求解任务与近期 Trace",
+                    "ok": True,
+                    "detail": f"运行中求解器 {len(running_jobs)} 个 · 历史记录 {len(jobs)} 条 · 最近 Trace {len(traces)} 份",
+                },
+            ]
+            return {
+                "ok": all(c["ok"] for c in checks[:2]),
+                "token_cost": 0,
+                "checks": checks,
+                "active_jobs": len(running_jobs),
+            }
+
+        return JSONResponse(await asyncio.to_thread(_collect))
+
     routes = [
         Route("/api/health", health, methods=["GET"]),
+        Route("/api/doctor", doctor_ep, methods=["GET"]),
         Route("/api/brain", get_brain, methods=["GET"]),
         Route("/api/brain", update_brain, methods=["PUT"]),
         Route("/api/brain/test", test_brain, methods=["POST"]),
@@ -1081,6 +1272,7 @@ def create_app(
         Route("/api/jobs/{run_id}", delete_job_ep, methods=["DELETE"]),
         Route("/api/jobs/{run_id}/stop", stop_job_ep, methods=["POST"]),
         Route("/api/jobs/{run_id}/message", message_job_ep, methods=["POST"]),
+        Route("/api/jobs/{run_id}/guide", guide_job_ep, methods=["POST"]),
         Route("/api/jobs/{run_id}/confirm-login", confirm_login_job_ep, methods=["POST"]),
         Route("/api/jobs/{run_id}/events", stream_job_events_ep, methods=["GET"]),
         Route("/api/jobs/{run_id}/structured", get_job_structured_ep, methods=["GET"]),
@@ -1126,6 +1318,8 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette):
+        # Best-effort startup sweep of orphaned ctf-agent Docker containers left by hard-killed runs
+        asyncio.create_task(job_mgr.cleanup_orphan_sandboxes(), name="ctf_startup_orphan_sweep")
         yield
         for tid in list(chat_run_mgr.running_thread_ids()):
             chat_run_mgr.stop_run(tid)

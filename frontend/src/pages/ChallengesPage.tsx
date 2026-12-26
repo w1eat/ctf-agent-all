@@ -65,12 +65,12 @@ export function ChallengesPage({ challenges, onRefresh, onAskAgent, onStartSingl
   }, [challenges, query, catFilter, stateFilter]);
 
   useEffect(() => {
-    if (selectedName && !filtered.some((c) => c.dir_name === selectedName)) {
+    if (selectedName && challenges.length > 0 && !filtered.some((c) => c.dir_name === selectedName)) {
       setSelectedName(filtered[0]?.dir_name || '');
     } else if (!selectedName && filtered.length > 0) {
       setSelectedName(filtered[0].dir_name);
     }
-  }, [filtered, selectedName]);
+  }, [filtered, selectedName, challenges.length]);
 
   useEffect(() => {
     if (!selectedName) {
@@ -158,7 +158,7 @@ export function ChallengesPage({ challenges, onRefresh, onAskAgent, onStartSingl
       setNewDesc('');
       setNewConn('');
       onRefresh();
-      setSelectedName(res.dir_name);
+      setTimeout(() => setSelectedName(res.dir_name), 150);
     } catch (err: any) {
       setCreateErr(err.message || String(err));
     }
@@ -341,8 +341,11 @@ export function ChallengesPage({ challenges, onRefresh, onAskAgent, onStartSingl
                     disabled={starting}
                     onClick={async () => {
                       setStarting(true);
+                      setFeedback(null);
                       try {
-                        await onStartSingleSolve(detail.dir_name);
+                        await onStartSingleSolve(detail.rel_path || detail.dir_name);
+                      } catch (err: any) {
+                        setFeedback({ ok: false, text: `启动求解失败: ${err?.message || String(err)}` });
                       } finally {
                         setStarting(false);
                       }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ipaddress
 import json
 import os
@@ -58,7 +59,9 @@ TOOL_LABELS: dict[str, str] = {
     "create_local_challenge": "创建本地题目包",
     "start_solve_job": "启动 CTF-Solve 求解任务",
     "list_solve_jobs": "查看求解任务列表",
+    "wait_for_solve_jobs": "响应式等待求解器子代理事件",
     "get_solve_job_logs": "读取实时求解日志",
+    "guide_solve_job": "向运行中求解器注入实时纠偏指导",
     "send_coordinator_message": "向 Coordinator 注入实时指令",
     "confirm_platform_login": "确认浏览器登录完成并继续",
     "stop_solve_job": "停止运行中的求解任务",
@@ -323,7 +326,7 @@ def create_challenge_package(
             out = (dist_dir / safe_name).resolve()
             if not out.is_relative_to(dist_dir.resolve()):
                 continue
-            out.write_text(str(content), encoding="utf-8")
+            out.write_bytes(str(content).replace("\r\n", "\n").encode("utf-8"))
     # Preserve and auto-register any files already present in distfiles/ (e.g. downloaded via run_shell)
     if dist_dir.is_dir():
         for existing in sorted(dist_dir.rglob("*")):
@@ -394,9 +397,18 @@ def save_challenge_attachment(
     meta_path = ch_dir / "metadata.yml"
     raw_yml = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
     files_list = list(raw_yml.get("files") or [])
+    changed = False
     if rel_entry not in files_list:
         files_list.append(rel_entry)
         raw_yml["files"] = files_list
+        changed = True
+    cur_mode = str(raw_yml.get("challenge_mode") or "").lower()
+    has_conn = bool(str(raw_yml.get("connection_info") or "").strip())
+    next_mode = "hybrid" if has_conn else "attachment"
+    if cur_mode != next_mode:
+        raw_yml["challenge_mode"] = next_mode
+        changed = True
+    if changed:
         meta_path.write_text(
             yaml.safe_dump(raw_yml, allow_unicode=True, sort_keys=False),
             encoding="utf-8",
@@ -571,7 +583,8 @@ def _safe_workspace_path(repo_root: Path, rel_path: str, *, allow_env: bool = Fa
     target = (root / norm).resolve()
     if not target.is_relative_to(root):
         raise ValueError("路径不能超出当前工作区")
-    if not allow_env and (target.name == ".env" or target.name.startswith(".env.")):
+    low_name = target.name.lower()
+    if not allow_env and (low_name == ".env" or low_name.startswith(".env.")):
         raise ValueError("出于安全保护，禁止直接读取或覆盖 .env 凭据文件")
     return target
 
@@ -592,7 +605,11 @@ async def execute_http_request(args: dict[str, Any]) -> dict[str, Any]:
     verify_ssl = bool(args.get("verify_ssl", True))
     bypass_proxy = bool(args.get("bypass_proxy", False)) or _is_private_or_loopback_host(url)
 
+    max_read_bytes = 512 * 1024  # Cap RAM read to 512 KiB
     t0 = time.perf_counter()
+    raw_chunks: list[bytes] = []
+    total_read = 0
+    body_truncated = False
     async with httpx.AsyncClient(
         timeout=timeout_sec,
         follow_redirects=follow_redirects,
@@ -604,49 +621,110 @@ async def execute_http_request(args: dict[str, Any]) -> dict[str, Any]:
             req_kwargs["json"] = json_body
         elif text_body is not None:
             req_kwargs["content"] = str(text_body).encode("utf-8")
-        resp = await client.request(method, url, **req_kwargs)
+        async with client.stream(method, url, **req_kwargs) as resp:
+            status_code = resp.status_code
+            final_url = str(resp.url)
+            resp_headers_raw = resp.headers
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                if total_read + len(chunk) > max_read_bytes:
+                    remain = max_read_bytes - total_read
+                    if remain > 0:
+                        raw_chunks.append(chunk[:remain])
+                        total_read += remain
+                    body_truncated = True
+                    break
+                raw_chunks.append(chunk)
+                total_read += len(chunk)
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    raw_bytes = b"".join(raw_chunks)
 
-    ctype = resp.headers.get("content-type", "")
+    ctype = resp_headers_raw.get("content-type", "")
+    ctype_low = ctype.lower()
+    is_binary = (
+        any(ctype_low.startswith(p) for p in ("image/", "audio/", "video/", "application/octet-stream", "application/zip", "application/pdf", "application/gzip"))
+        or (b"\x00" in raw_bytes[:2048])
+    )
     parsed_json: Any = None
     body_text = ""
-    if "json" in ctype.lower():
-        try:
-            parsed_json = resp.json()
-        except Exception:
-            body_text = resp.text[:16000]
-    else:
-        body_text = resp.text[:16000]
+    if not is_binary:
+        decoded_text = raw_bytes.decode("utf-8", errors="replace")
+        if "json" in ctype_low and not body_truncated and len(decoded_text) <= 64000:
+            try:
+                parsed_json = json.loads(decoded_text)
+            except Exception:
+                body_text = decoded_text[:16000]
+                if len(decoded_text) > 16000:
+                    body_truncated = True
+        else:
+            body_text = decoded_text[:16000]
+            if len(decoded_text) > 16000:
+                body_truncated = True
 
     resp_headers = {
         k: v
-        for k, v in list(resp.headers.items())[:24]
+        for k, v in list(resp_headers_raw.items())[:24]
         if k.lower() not in {"set-cookie"}
     }
-    if "set-cookie" in resp.headers:
-        resp_headers["set-cookie"] = resp.headers.get("set-cookie", "")[:500]
+    if "set-cookie" in resp_headers_raw:
+        resp_headers["set-cookie"] = resp_headers_raw.get("set-cookie", "")[:500]
 
     result: dict[str, Any] = {
-        "status_code": resp.status_code,
-        "ok": 200 <= resp.status_code < 400,
-        "url": str(resp.url),
+        "status_code": status_code,
+        "ok": 200 <= status_code < 400,
+        "url": final_url,
         "latency_ms": latency_ms,
         "content_type": ctype,
+        "bytes": total_read,
         "headers": resp_headers,
     }
-    if parsed_json is not None:
+    if is_binary:
+        result["binary"] = True
+        result["text"] = f"[二进制响应 {ctype or 'application/octet-stream'}，已读取 {total_read} 字节，已跳过文本解码；如需保存请用 run_shell 下载]"
+    elif parsed_json is not None:
         result["json"] = parsed_json
     else:
         result["text"] = body_text
-        if len(resp.text) > 16000:
-            result["truncated"] = True
+    if body_truncated:
+        result["truncated"] = True
     return result
+
+
+async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Force-terminate a subprocess and its full child tree without hanging on open pipes."""
+    pid = proc.pid
+    if os.name == "nt" and pid:
+        # Run taskkill /F /T BEFORE proc.kill() so Windows can walk the live parent->child tree.
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/F",
+                "/T",
+                "/PID",
+                str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=3.0)
+        except Exception:
+            pass
+    elif os.name != "nt" and pid:
+        import signal as _sig
+
+        with contextlib.suppress(ProcessLookupError, PermissionError, Exception):
+            os.killpg(pid, _sig.SIGKILL)
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    except Exception:
+        pass
 
 
 async def execute_shell_command(
     store: WebUIStore,
     repo_root: Path,
     args: dict[str, Any],
+    cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     command = str(args.get("command") or "").strip()
     if not command:
@@ -682,33 +760,69 @@ async def execute_shell_command(
         argv = ["/bin/sh", "-lc", command]
 
     t0 = time.perf_counter()
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(workdir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(workdir),
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": env,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = await asyncio.create_subprocess_exec(*argv, **popen_kwargs)
     timed_out = False
+    cancelled = False
+    comm_task = asyncio.create_task(proc.communicate())
+    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+    stdout_b = b""
+    stderr_b = b""
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=float(timeout_sec))
-    except TimeoutError:
-        timed_out = True
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        stdout_b, stderr_b = await proc.communicate()
+        wait_set: set[asyncio.Task[Any]] = {comm_task}
+        if cancel_task is not None:
+            wait_set.add(cancel_task)
+        done, pending = await asyncio.wait(
+            wait_set,
+            timeout=float(timeout_sec),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            timed_out = True
+            if cancel_task is not None:
+                cancel_task.cancel()
+            await _kill_process_tree(proc)
+            # Keep comm_task running briefly AFTER killing the tree so partial stdout/stderr flushes cleanly
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(comm_task, timeout=1.5)
+            except BaseException:
+                comm_task.cancel()
+                stdout_b, stderr_b = b"", b""
+        elif cancel_task is not None and cancel_task in done:
+            cancelled = True
+            await _kill_process_tree(proc)
+            comm_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(comm_task, timeout=1.0)
+        else:
+            if cancel_task is not None:
+                cancel_task.cancel()
+            stdout_b, stderr_b = comm_task.result()
+    except asyncio.CancelledError:
+        await _kill_process_tree(proc)
+        comm_task.cancel()
+        if cancel_task is not None:
+            cancel_task.cancel()
+        raise
 
     stdout = stdout_b.decode("utf-8", errors="replace")
     stderr = stderr_b.decode("utf-8", errors="replace")
     return {
-        "exit_code": proc.returncode if not timed_out else -1,
+        "exit_code": proc.returncode if not (timed_out or cancelled) else -1,
         "timed_out": timed_out,
+        "cancelled": cancelled,
         "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "cwd": str(workdir.relative_to(repo_root.resolve())).replace("\\", "/") if workdir != repo_root.resolve() else ".",
         "stdout": stdout[:16000],
-        "stderr": stderr[:8000],
+        "stderr": stderr[:8000] if not cancelled else "命令已随停止信号立即中断。",
         "stdout_truncated": len(stdout) > 16000,
     }
 
@@ -882,6 +996,8 @@ class CtfAgentToolRegistry:
         repo_root: Path | None = None,
         delegate_handler: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         thread_id_getter: Callable[[], str] | None = None,
+        cancel_event_getter: Callable[[], asyncio.Event | None] | None = None,
+        steer_event_getter: Callable[[], asyncio.Event | None] | None = None,
         allow_local_exec: bool = True,
     ) -> None:
         self.store = store
@@ -889,6 +1005,8 @@ class CtfAgentToolRegistry:
         self.repo_root = (repo_root or Path.cwd()).resolve()
         self.delegate_handler = delegate_handler
         self.thread_id_getter = thread_id_getter
+        self.cancel_event_getter = cancel_event_getter
+        self.steer_event_getter = steer_event_getter
         self.allow_local_exec = allow_local_exec
 
     def _challenges_root(self, settings: AgentRuntimeSettings) -> Path:
@@ -1118,6 +1236,20 @@ class CtfAgentToolRegistry:
                 "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
             },
             {
+                "name": "wait_for_solve_jobs",
+                "description": "事件驱动式等待后台求解器子代理（严禁使用 run_shell sleep 盲等！）：只要任意求解器拿到 Flag、结束、或用户追加指令/点停止，会 0ms 立即唤醒并返回所有任务的最新状态摘要。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_sec": {
+                            "type": "number",
+                            "description": "最长等待秒数（5~180，默认 60；有事件发生会立刻提前返回）",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "get_solve_job_logs",
                 "description": "读取指定求解任务 run_id 的最新终端输出日志与 Flag 发现摘要。",
                 "parameters": {
@@ -1127,6 +1259,19 @@ class CtfAgentToolRegistry:
                         "tail_lines": {"type": "integer", "description": "返回最后多少行日志，默认 80"},
                     },
                     "required": ["run_id"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "guide_solve_job",
+                "description": "向正在运行的单题 UnifiedSolver 求解器子代理实时注入纠偏指导/新线索/换向策略（无需杀进程重启，不丢失沙箱工作区现场；适合发现子代理跑偏、卡循环或靶机已重启时使用）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "run_id": {"type": "string", "description": "正在运行的求解任务 run_id"},
+                        "guidance": {"type": "string", "description": "具体明确的纠偏建议、漏洞切入点、已排除方向或最新靶机地址"},
+                    },
+                    "required": ["run_id", "guidance"],
                     "additionalProperties": False,
                 },
             },
@@ -1386,7 +1531,8 @@ class CtfAgentToolRegistry:
             return await execute_http_request(args)
 
         if name == "run_shell":
-            return await execute_shell_command(self.store, self.repo_root, args)
+            cancel_ev = self.cancel_event_getter() if self.cancel_event_getter else None
+            return await execute_shell_command(self.store, self.repo_root, args, cancel_event=cancel_ev)
 
         if name == "list_workspace_files":
             sub = str(args.get("subpath") or "").strip().replace("\\", "/").lstrip("/")
@@ -1438,20 +1584,28 @@ class CtfAgentToolRegistry:
             target_path = _safe_workspace_path(self.repo_root, str(args.get("path") or ""))
             if not target_path.is_file():
                 raise FileNotFoundError(f"文件不存在: {args.get('path')}")
+            raw_bytes = target_path.read_bytes()
+            if b"\x00" in raw_bytes[:2048]:
+                raise ValueError("不支持对二进制文件执行 patch_workspace_file")
             old_text = str(args.get("target") or "")
             new_text = str(args.get("replacement") or "")
             if not old_text:
                 raise ValueError("target 不能为空")
-            cur = target_path.read_text(encoding="utf-8", errors="replace")
-            if old_text not in cur:
+            cur = raw_bytes.decode("utf-8", errors="replace")
+            count = cur.count(old_text)
+            if count == 0:
                 raise ValueError("未在文件中找到完全匹配的 target 片段，请先 read_workspace_file 核对内容")
             replace_all = bool(args.get("replace_all", False))
+            if count > 1 and not replace_all:
+                raise ValueError(
+                    f"target 在文件中匹配到 {count} 处，请提供更多上下文行使其唯一，或显式设置 replace_all=true"
+                )
             updated = cur.replace(old_text, new_text) if replace_all else cur.replace(old_text, new_text, 1)
             target_path.write_text(updated, encoding="utf-8")
             return {
                 "ok": True,
                 "path": str(target_path.relative_to(self.repo_root.resolve())).replace("\\", "/"),
-                "occurrences": cur.count(old_text) if replace_all else 1,
+                "occurrences": count if replace_all else 1,
                 "bytes": len(updated.encode("utf-8")),
             }
 
@@ -1488,8 +1642,8 @@ class CtfAgentToolRegistry:
                 inspect_solver_mcp_config, self.repo_root, settings.default_solver_mcp_config
             )
             docker_bin = shutil.which("docker")
-            local_kb = LocalKnowledge().status()
-            inbox = list_inbox_drafts()
+            local_kb = await asyncio.to_thread(lambda: LocalKnowledge().status())
+            inbox = await asyncio.to_thread(list_inbox_drafts)
             return {
                 "challenges_total": len(challenges),
                 "challenges_solved": sum(1 for c in challenges if c.get("state") == "solved"),
@@ -1499,7 +1653,7 @@ class CtfAgentToolRegistry:
                 "docker_cli_present": bool(docker_bin),
                 "solver_mcp_configured": bool(mcp_info.get("configured")),
                 "solver_mcp_servers": list((mcp_info.get("servers") or {}).keys()),
-                "local_knowledge_docs": local_kb.get("document_count", 0),
+                "local_knowledge_docs": int(local_kb.get("documents") or local_kb.get("document_count") or 0),
                 "knowledge_inbox_pending": len(inbox),
                 "default_models": settings.default_models,
             }
@@ -1596,6 +1750,17 @@ class CtfAgentToolRegistry:
                 "historical_state_runs": self.job_manager.list_historical_state_runs(limit=15),
             }
 
+        if name == "wait_for_solve_jobs":
+            tid = self.thread_id_getter() if self.thread_id_getter else ""
+            cancel_ev = self.cancel_event_getter() if self.cancel_event_getter else None
+            steer_ev = self.steer_event_getter() if self.steer_event_getter else None
+            return await self.job_manager.wait_for_jobs(
+                thread_id=tid,
+                timeout_sec=float(args.get("timeout_sec") or 60.0),
+                cancel_event=cancel_ev,
+                steer_event=steer_ev,
+            )
+
         if name == "get_solve_job_logs":
             run_id = str(args.get("run_id") or "")
             tail = max(10, min(int(args.get("tail_lines") or 80), 400))
@@ -1619,6 +1784,13 @@ class CtfAgentToolRegistry:
                 "trace_progress": trace_progress,
                 "logs": logs[-tail:],
             }
+
+        if name == "guide_solve_job":
+            return self.job_manager.send_solver_guidance(
+                str(args.get("run_id") or ""),
+                str(args.get("guidance") or ""),
+                sender="coordinator",
+            )
 
         if name == "send_coordinator_message":
             return await self.job_manager.send_operator_message(
@@ -1654,7 +1826,7 @@ class CtfAgentToolRegistry:
             draft = str(args.get("draft_filename") or "").strip()
             if not draft or "/" in draft or "\\" in draft or ".." in draft:
                 raise ValueError("draft_filename 必须是 knowledge/inbox/ 下的单个文件名")
-            return await asyncio.to_thread(approve_draft, draft)
+            return await asyncio.to_thread(approve_draft, draft, allow_operator_review=True)
 
         if name == "sync_external_knowledge":
             ref = str(args.get("ref") or "main").strip() or "main"

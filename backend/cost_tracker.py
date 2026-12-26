@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 # Provider ID mapping for genai-prices
 PROVIDER_MAP: dict[str, str] = {
     "openai": "openai",
+    "anthropic": "anthropic",
     "bedrock": "anthropic",
     "claude-sdk": "anthropic",
     "azure": "openai",
@@ -23,6 +24,7 @@ PROVIDER_MAP: dict[str, str] = {
     "zen": "openai",
     "codex": "openai",
     "google": "google",
+    "gemini": "google",
 }
 
 # Official standard API estimates, checked 2026-10-23. These override the

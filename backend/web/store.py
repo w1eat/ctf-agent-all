@@ -504,36 +504,71 @@ class WebUIStore:
         new_thread_id: str,
         up_to_message_id: str | None = None,
     ) -> dict[str, Any] | None:
-        src = self.get_chat_thread(source_thread_id)
-        if not src:
-            return None
-        msgs = self.list_chat_messages(source_thread_id)
-        copied: list[dict[str, Any]] = []
-        for m in msgs:
-            copied.append(m)
-            if up_to_message_id and m["id"] == up_to_message_id:
-                break
-        created = self.create_chat_thread(
-            thread_id=new_thread_id,
-            title=f"{src['title']} (分支)",
-            challenge_name=src.get("challenge_name"),
-            agent_id=str(src.get("agent_id") or "ctco"),
-        )
-        old_to_new_id: dict[str, str] = {}
-        for m in copied:
-            nid = new_id("msg")
-            old_to_new_id[m["id"]] = nid
-            self.append_chat_message(
-                msg_id=nid,
-                thread_id=new_thread_id,
-                role=m["role"],
-                content=m["content"],
-                thinking=m.get("thinking", ""),
-                tool_events=m.get("tool_events", []),
-                metadata=m.get("metadata", {}),
-            )
-        # Also copy structured LLM transcript items up to the forked boundary
+        now = time.time()
         with self._connect() as conn:
+            src_row = conn.execute(
+                "SELECT id, title, challenge_name, agent_id FROM chat_threads WHERE id = ?",
+                (source_thread_id,),
+            ).fetchone()
+            if not src_row:
+                return None
+            msg_rows = conn.execute(
+                """
+                SELECT id, role, content, thinking, tool_events_json, metadata_json, created_at
+                FROM chat_messages
+                WHERE thread_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (source_thread_id,),
+            ).fetchall()
+            copied_rows: list[sqlite3.Row] = []
+            found_boundary = up_to_message_id is None
+            for mr in msg_rows:
+                copied_rows.append(mr)
+                if up_to_message_id and mr["id"] == up_to_message_id:
+                    found_boundary = True
+                    break
+            if up_to_message_id and not found_boundary:
+                return None
+
+            new_title = f"{src_row['title']} (分支)"
+            conn.execute(
+                """
+                INSERT INTO chat_threads (id, title, challenge_name, agent_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_thread_id,
+                    new_title,
+                    src_row["challenge_name"],
+                    str(src_row["agent_id"] or "ctco"),
+                    now,
+                    now,
+                ),
+            )
+            old_to_new_id: dict[str, str] = {}
+            for mr in copied_rows:
+                nid = new_id("msg")
+                old_to_new_id[str(mr["id"])] = nid
+                conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        id, thread_id, role, content, thinking,
+                        tool_events_json, metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        nid,
+                        new_thread_id,
+                        mr["role"],
+                        mr["content"],
+                        mr["thinking"],
+                        mr["tool_events_json"],
+                        mr["metadata_json"],
+                        mr["created_at"],
+                    ),
+                )
             src_items = conn.execute(
                 """
                 SELECT seq, chat_message_id, role, payload_json, created_at
@@ -545,20 +580,38 @@ class WebUIStore:
             ).fetchall()
             if src_items:
                 allowed_msg_ids = set(old_to_new_id.keys())
-                # If forking mid-thread, stop at the last seq belonging to copied messages
-                max_seq = None
+                max_seq: int | None = None
                 if up_to_message_id:
                     for row in src_items:
                         if row["chat_message_id"] in allowed_msg_ids:
                             max_seq = int(row["seq"])
-                to_insert = []
-                for row in src_items:
-                    if max_seq is not None and int(row["seq"]) > max_seq:
-                        break
-                    mapped_cid = old_to_new_id.get(row["chat_message_id"], "")
-                    to_insert.append(
-                        (new_thread_id, mapped_cid, row["role"], row["payload_json"], row["created_at"])
+                    # If no thread_llm_items match the copied boundary messages, copy none (never leak future items)
+                    to_insert = (
+                        [
+                            (
+                                new_thread_id,
+                                old_to_new_id.get(row["chat_message_id"], ""),
+                                row["role"],
+                                row["payload_json"],
+                                row["created_at"],
+                            )
+                            for row in src_items
+                            if max_seq is not None and int(row["seq"]) <= max_seq
+                        ]
+                        if max_seq is not None
+                        else []
                     )
+                else:
+                    to_insert = [
+                        (
+                            new_thread_id,
+                            old_to_new_id.get(row["chat_message_id"], ""),
+                            row["role"],
+                            row["payload_json"],
+                            row["created_at"],
+                        )
+                        for row in src_items
+                    ]
                 if to_insert:
                     conn.executemany(
                         """
@@ -567,41 +620,44 @@ class WebUIStore:
                         """,
                         to_insert,
                     )
-            board_rows = conn.execute(
-                """
-                SELECT challenge_name, category, status, endpoint, solver_run_id,
-                       candidate_flag, submitted, notes, updated_at
-                FROM competition_board
-                WHERE thread_id = ?
-                """,
-                (source_thread_id,),
-            ).fetchall()
-            if board_rows:
-                conn.executemany(
+            # Only copy competition_board for full-thread forks, and clear solver_run_id ownership so
+            # deleting/stopping a forked branch never kills or deletes the parent thread's live solve jobs.
+            if not up_to_message_id:
+                board_rows = conn.execute(
                     """
-                    INSERT OR REPLACE INTO competition_board (
-                        thread_id, challenge_name, category, status, endpoint,
-                        solver_run_id, candidate_flag, submitted, notes, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    SELECT challenge_name, category, status, endpoint,
+                           candidate_flag, submitted, notes, updated_at
+                    FROM competition_board
+                    WHERE thread_id = ?
                     """,
-                    [
-                        (
-                            new_thread_id,
-                            r["challenge_name"],
-                            r["category"],
-                            r["status"],
-                            r["endpoint"],
-                            r["solver_run_id"],
-                            r["candidate_flag"],
-                            r["submitted"],
-                            r["notes"],
-                            r["updated_at"],
+                    (source_thread_id,),
+                ).fetchall()
+                if board_rows:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO competition_board (
+                            thread_id, challenge_name, category, status, endpoint,
+                            solver_run_id, candidate_flag, submitted, notes, updated_at
                         )
-                        for r in board_rows
-                    ],
-                )
-        return created
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                new_thread_id,
+                                r["challenge_name"],
+                                r["category"],
+                                r["status"],
+                                r["endpoint"],
+                                "",
+                                r["candidate_flag"],
+                                r["submitted"],
+                                r["notes"],
+                                r["updated_at"],
+                            )
+                            for r in board_rows
+                        ],
+                    )
+        return self.get_chat_thread(new_thread_id)
 
     def rewind_chat_thread(
         self,
@@ -852,13 +908,14 @@ class WebUIStore:
                 new_notes = cur_notes
 
                 if flags:
-                    if cur_status != "solved":
+                    if cur_status != "solved" and not bool(r["submitted"]):
                         new_status = "candidate"
-                    if not new_flag:
-                        new_flag = flags[0][:160]
-                    cleaned_notes = cur_notes.replace("求解器运行中", "").strip(" ,，;；")
-                    tag = "求解器检测到候选 Flag"
-                    new_notes = f"{cleaned_notes} · {tag}" if cleaned_notes and tag not in cleaned_notes else (cleaned_notes or tag)
+                        new_flag = flags[-1][:160]
+                        cleaned_notes = cur_notes.replace("求解器运行中", "").strip(" ,，;；")
+                        tag = "求解器检测到候选 Flag"
+                        new_notes = f"{cleaned_notes} · {tag}" if cleaned_notes and tag not in cleaned_notes else (cleaned_notes or tag)
+                    elif not new_flag:
+                        new_flag = flags[-1][:160]
                 elif job_status in {"failed", "stopped", "interrupted"} and cur_status == "solving":
                     new_status = "blocked"
                     cleaned_notes = cur_notes.replace("求解器运行中", "").strip(" ,，;；")
@@ -971,8 +1028,9 @@ class WebUIStore:
         return existing
 
     def list_thread_linked_run_ids(self, thread_id: str) -> list[str]:
-        """Collect every solve job run_id associated with a thread (direct column, board, or tool events)."""
+        """Collect solve job run_ids owned by this thread (excluding jobs owned by a different thread, e.g. fork parent)."""
         run_ids: set[str] = set()
+        candidate_ids: set[str] = set()
         with self._connect() as conn:
             for r in conn.execute(
                 "SELECT run_id FROM solve_jobs WHERE thread_id = ?",
@@ -985,7 +1043,7 @@ class WebUIStore:
                 (thread_id,),
             ).fetchall():
                 if r["solver_run_id"]:
-                    run_ids.add(str(r["solver_run_id"]))
+                    candidate_ids.add(str(r["solver_run_id"]))
             for r in conn.execute(
                 "SELECT tool_events_json FROM chat_messages WHERE thread_id = ? AND tool_events_json != '[]'",
                 (thread_id,),
@@ -999,7 +1057,22 @@ class WebUIStore:
                         continue
                     res = ev.get("result")
                     if isinstance(res, dict) and res.get("run_id"):
-                        run_ids.add(str(res["run_id"]))
+                        candidate_ids.add(str(res["run_id"]))
+            # Only adopt legacy/unowned candidate run_ids (solve_jobs.thread_id == '' or == thread_id)
+            extra = candidate_ids - run_ids
+            if extra:
+                placeholders = ",".join("?" for _ in extra)
+                owners = {
+                    str(r["run_id"]): str(r["thread_id"] or "")
+                    for r in conn.execute(
+                        f"SELECT run_id, thread_id FROM solve_jobs WHERE run_id IN ({placeholders})",
+                        list(extra),
+                    ).fetchall()
+                }
+                for cid in extra:
+                    owner = owners.get(cid, "")
+                    if owner in {"", thread_id}:
+                        run_ids.add(cid)
         return sorted(run_ids)
 
     # --- Custom Agents & Coordinators ---
@@ -1047,12 +1120,13 @@ class WebUIStore:
         existing = self.get_agent(str(agent["id"]))
         created_at = existing["created_at"] if existing else now
         is_builtin = 1 if (existing["is_builtin"] if existing else bool(agent.get("is_builtin"))) else 0
-        # Preserve existing api_key_override unless explicitly overwritten or cleared
+        # Preserve existing api_key_override unless explicitly overwritten (non-masked) or cleared
         prev_key = str(existing.get("api_key_override") or "") if existing else ""
+        raw_ov = str(agent.get("api_key_override") or "").strip() if agent.get("api_key_override") is not None else ""
         if agent.get("clear_api_key_override"):
             new_key = ""
-        elif agent.get("api_key_override") is not None and str(agent.get("api_key_override")).strip() != "":
-            new_key = str(agent["api_key_override"]).strip()
+        elif raw_ov and "••••" not in raw_ov:
+            new_key = raw_ov
         else:
             new_key = prev_key
         with self._connect() as conn:

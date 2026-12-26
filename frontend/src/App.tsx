@@ -116,7 +116,15 @@ export function App() {
       })
       .catch(() => {});
     refreshThreads().then((list) => {
-      if (list.length === 0) return;
+      if (list.length === 0) {
+        setActiveThreadId(null);
+        try {
+          localStorage.removeItem('ctf_agent_active_thread_id');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       const saved = (() => {
         try {
           return localStorage.getItem('ctf_agent_active_thread_id');
@@ -167,13 +175,18 @@ export function App() {
 
   const handleDeleteThread = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    await api.deleteChatThread(id);
-    const next = threads.filter((t) => t.id !== id);
-    setThreads(next);
-    if (activeThreadId === id) {
-      setActiveThreadId(next[0]?.id || null);
+    try {
+      await api.deleteChatThread(id);
+      setThreads((prev) => {
+        const next = prev.filter((t) => t.id !== id);
+        setActiveThreadId((cur) => (cur === id ? next[0]?.id || null : cur));
+        return next;
+      });
+      setRunningThreadIds((prev) => prev.filter((x) => x !== id));
+      void refreshJobs();
+    } catch {
+      void refreshThreads();
     }
-    void refreshJobs();
   };
 
   const handleAskAgent = (prompt: string) => {
@@ -310,7 +323,11 @@ export function App() {
           <Settings size={16} /> 系统设置
           {runtimeSettings && (
             <span className="badge badge-slate" style={{ marginLeft: 'auto', fontSize: '0.67rem' }}>
-              {runtimeSettings.agent_mode === 'standard' ? 'std' : runtimeSettings.agent_mode}
+              {runtimeSettings.agent_mode === 'swarm_race'
+                ? 'swarm'
+                : runtimeSettings.agent_mode === 'plan'
+                  ? 'plan'
+                  : 'auto'}
             </span>
           )}
         </button>
@@ -331,6 +348,7 @@ export function App() {
         {/* Keep ChatWorkbenchPage mounted across tab switches so SSE streams stay live */}
         <div style={{ display: tab === 'chat' ? 'block' : 'none', height: '100%' }}>
           <ChatWorkbenchPage
+            isVisible={tab === 'chat'}
             threadId={activeThreadId}
             brainConfig={brainConfig}
             settings={runtimeSettings}
@@ -373,7 +391,16 @@ export function App() {
             agents={agents}
             toolGroups={toolGroups}
             templates={agentTemplates}
-            onRefresh={refreshAgents}
+            onRefresh={() => {
+              void api.listAgents().then((r) => {
+                setAgents(r.agents || []);
+                setToolGroups(r.tool_groups || {});
+                setAgentTemplates(r.templates || []);
+                if (activeAgentId && !(r.agents || []).some((a: any) => a.id === activeAgentId)) {
+                  setActiveAgentId('ctco');
+                }
+              }).catch(() => {});
+            }}
             onUseInChat={async (aid) => {
               setActiveAgentId(aid);
               if (activeThreadId) {
