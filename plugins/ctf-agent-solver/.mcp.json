@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "ctf-android-runtime": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-sync",
+        "--directory",
+        "E:\\华为杯\\AGENT\\ctf-agent",
+        "python",
+        "-m",
+        "backend.android_runtime_mcp",
+        "E:\\华为杯\\AGENT\\ctf-agent\\solver-mcp.local.json"
+      ]
+    }
+  }
+}

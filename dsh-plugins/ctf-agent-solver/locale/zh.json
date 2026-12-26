@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "CTF Agent Solver（CTF 解题代理）",
+    "description": "接入 Codex 的 ctf-agent-solver 技能及其 ctf-android-runtime MCP 服务：按通道并发解题、以证据门槛校验 flag，并按需启动 Android 运行时。"
+  }
+}

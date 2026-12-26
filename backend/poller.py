@@ -60,7 +60,7 @@ class CTFdPoller:
         """Non-blocking get — returns None if no event within timeout."""
         try:
             return await asyncio.wait_for(self._event_queue.get(), timeout=timeout)
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             return None
 
     def wake(self) -> None:

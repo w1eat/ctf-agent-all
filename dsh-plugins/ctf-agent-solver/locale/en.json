@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "CTF Agent Solver",
+    "description": "Adds the Codex ctf-agent-solver skill and its ctf-android-runtime MCP server: sandboxed CTF solving lanes, evidence-gated flag verification, and on-demand Android runtime control."
+  }
+}

@@ -76,11 +76,14 @@ class ModelUsageMonitor(AbstractCapability[Any]):
     def finish(self, usage: Any) -> None:
         """Reconcile partial SDK usage and elapsed time exactly once, before returning a result."""
         if not isinstance(usage, RunUsage):
-            usage = RunUsage(**{
-                name: getattr(usage, name, 0) for name in (
-                    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "requests", "tool_calls",
-                )
-            })
+            usage = RunUsage(
+                input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+                output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+                cache_read_tokens=int(getattr(usage, "cache_read_tokens", 0) or 0),
+                cache_write_tokens=int(getattr(usage, "cache_write_tokens", 0) or 0),
+                requests=int(getattr(usage, "requests", 0) or 0),
+                tool_calls=int(getattr(usage, "tool_calls", 0) or 0),
+            )
         remaining = usage - self.recorded
         if remaining.input_tokens > 0 or remaining.output_tokens > 0 or remaining.cache_read_tokens > 0:
             self.tracker.record(self.agent_name, remaining, self.model_name, self.provider, category=self.category)

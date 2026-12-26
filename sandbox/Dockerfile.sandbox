@@ -8,10 +8,10 @@ FROM ubuntu:22.04 AS ctf-full-base
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
 ARG APT_MIRROR=http://mirrors.ustc.edu.cn
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
 ENV DEBIAN_FRONTEND=noninteractive \
     TERM=xterm \
-    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-    PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
     KERAS_BACKEND=torch \
     GHIDRA_INSTALL_DIR=/opt/ghidra \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
@@ -36,7 +36,7 @@ RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "300";\nAcquire::https
     && apt-get update && apt-get install -y --no-install-recommends \
     adb binutils binwalk bsdmainutils build-essential ca-certificates cmake \
     curl dcfldd dnsutils exiftool ffmpeg ffuf file foremost gdb gdb-multiarch \
-    gcc-multilib git hashcat john jq libbz2-dev libc6-dev-i386 libeigen3-dev \
+    gcc-multilib git hashcat jq libbz2-dev libc6-dev-i386 libeigen3-dev \
     libfplll-dev libgmp-dev libhwloc-dev libjpeg-dev libmcrypt-dev libmhash-dev \
     libmpfr-dev libssl-dev libz3-dev ltrace make ncurses-term netcat-openbsd \
     nmap openjdk-21-jdk-headless openssl p7zip-full patchelf pngcheck \
@@ -113,11 +113,13 @@ RUN --mount=type=cache,target=/root/.cache/pip \
            && echo '019463a7566401db8b1ed142026086db8fa680abda49ec41a60a8718d88e891d  '"$wheel" | sha256sum -c -; then \
            break; \
          fi; \
+         rm -f "$wheel"; \
          curl -fL -C - --connect-timeout 30 --max-time 900 \
            --speed-time 120 --speed-limit 1024 -o "$wheel" \
            'https://download-r2.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp310-cp310-manylinux_2_28_x86_64.whl' \
          && echo '019463a7566401db8b1ed142026086db8fa680abda49ec41a60a8718d88e891d  '"$wheel" | sha256sum -c - \
          && break; \
+         rm -f "$wheel"; \
          if [ "$attempt" -eq 10 ]; then exit 1; fi; \
          sleep 2; \
        done \
@@ -169,7 +171,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends aapt apksigner 
     && chmod +x /usr/local/bin/smali /usr/local/bin/baksmali /usr/local/bin/enjarify
 
 COPY sandbox/qiling-requirements.lock /tmp/qiling-requirements.lock
-RUN /usr/bin/python3 -m venv /opt/qiling-venv \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /usr/bin/python3 -m venv /opt/qiling-venv \
     && /opt/qiling-venv/bin/pip install -r /tmp/qiling-requirements.lock \
     && /opt/qiling-venv/bin/pip check \
     && ln -s /opt/qiling-venv/bin/qltool /usr/local/bin/qltool \
@@ -196,7 +199,7 @@ FROM ${CTF_BASE_IMAGE} AS ctf-sandbox
 # Additional CTF utilities are kept after the existing image layers to avoid
 # rebuilding the larger toolchains whenever this selection changes.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cargo gdbserver golang nasm nodejs outguess pcapfix php-cli qemu-system-arm \
+    cargo gdbserver golang nasm outguess pcapfix php-cli qemu-system-arm \
     qemu-system-mips qemu-system-x86 qpdf rustc socat yara \
     && rm -rf /var/lib/apt/lists/*
 
@@ -277,6 +280,7 @@ COPY sandbox/smoke.py /opt/ctf/smoke.py
 COPY sandbox/fixtures/TestActivity.apk /opt/ctf/fixtures/TestActivity.apk
 RUN chmod +x /usr/local/bin/ctf-tools-check /usr/local/bin/mobile-device-check \
     && ctf-tools-check --write-reference /tools.txt \
-    && python3 -m pip check
+    && python3 -m pip check \
+    && /opt/slither-venv/bin/python -m pip check
 
 WORKDIR /challenge

@@ -45,16 +45,65 @@ class LocalEnvironmentManager:
     @staticmethod
     def validate_compose(path: Path) -> dict[str, Any]:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            raise RuntimeError("Compose file must be a mapping")
+        if data.get("include"):
+            raise RuntimeError("Compose top-level 'include' is forbidden")
+        top_volumes = data.get("volumes")
+        if isinstance(top_volumes, dict):
+            for vol_name, vol_cfg in top_volumes.items():
+                if isinstance(vol_cfg, dict):
+                    driver_opts = vol_cfg.get("driver_opts")
+                    if isinstance(driver_opts, dict) and (
+                        driver_opts.get("device")
+                        or str(driver_opts.get("o", "")).casefold().find("bind") >= 0
+                    ):
+                        raise RuntimeError(f"Host bind driver_opts is forbidden in volume {vol_name!r}")
         services = data.get("services", {})
         if not isinstance(services, dict) or not services:
             raise RuntimeError("Compose file has no services")
-        forbidden_keys = {"privileged", "network_mode", "pid", "ipc", "devices", "cap_add", "cap_additions"}
+        forbidden_keys = {
+            "privileged",
+            "network_mode",
+            "pid",
+            "ipc",
+            "uts",
+            "cgroup",
+            "cgroup_parent",
+            "userns_mode",
+            "devices",
+            "device_cgroup_rules",
+            "cap_add",
+            "cap_additions",
+            "security_opt",
+            "volumes_from",
+            "extends",
+            "env_file",
+        }
+        compose_dir = path.parent.resolve()
         for name, service in services.items():
             if not isinstance(service, dict):
                 raise RuntimeError(f"Invalid compose service: {name}")
             for key in forbidden_keys:
                 if service.get(key):
                     raise RuntimeError(f"Compose service {name!r} uses forbidden option {key!r}")
+            build_cfg = service.get("build")
+            if isinstance(build_cfg, str):
+                context_path = (compose_dir / build_cfg).resolve()
+                if context_path != compose_dir and compose_dir not in context_path.parents:
+                    raise RuntimeError(f"Build context escapes compose directory in service {name!r}")
+            elif isinstance(build_cfg, dict):
+                raw_ctx = str(build_cfg.get("context", "."))
+                context_path = (compose_dir / raw_ctx).resolve()
+                if context_path != compose_dir and compose_dir not in context_path.parents:
+                    raise RuntimeError(f"Build context escapes compose directory in service {name!r}")
+                raw_df = build_cfg.get("dockerfile")
+                if raw_df:
+                    df_path = (context_path / str(raw_df)).resolve()
+                    if df_path != compose_dir and compose_dir not in df_path.parents:
+                        raise RuntimeError(f"Dockerfile escapes compose directory in service {name!r}")
+                if build_cfg.get("additional_contexts"):
+                    raise RuntimeError(f"Compose service {name!r} uses forbidden option 'build.additional_contexts'")
             for volume in service.get("volumes", []) or []:
                 if isinstance(volume, dict):
                     if str(volume.get("type", "")).casefold() == "bind":

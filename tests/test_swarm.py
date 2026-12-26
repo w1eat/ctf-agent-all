@@ -13,11 +13,14 @@ from backend.cost_tracker import CostTracker
 from backend.prompts import ChallengeMeta
 from backend.solver_base import (
     BLOCKED,
+    BUDGET_EXHAUSTED,
     CANDIDATE_FOUND,
     ERROR,
     FLAG_FOUND,
     GAVE_UP,
+    PROVIDER_UNAVAILABLE,
     QUOTA_ERROR,
+    VERIFIED,
     SolverResult,
 )
 
@@ -114,6 +117,182 @@ def test_status_refreshes_for_model_and_tool_activity_without_resetting_same_ope
 
 
 @pytest.mark.asyncio
+async def test_duplicate_models_have_distinct_roles_messages_and_results(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model", "model"], attempts=1)
+    created = []
+
+    def create(_self, spec):
+        solver = FakeSolver(spec, [result(BLOCKED)], delay=0.05)
+        created.append(solver)
+        return solver
+
+    monkeypatch.setattr(ChallengeSwarm, "_create_solver", create)
+    running = asyncio.create_task(swarm.run())
+    await asyncio.sleep(0.01)
+    ids = list(swarm.agent_models)
+    assert len(ids) == 2 and ids[0] != ids[1]
+    assert len(swarm.solvers) == 2
+    assert {solver.role for solver in created} == {"recon", "primary_analysis"}
+    assert all(solver.model_spec == "model" for solver in created)
+    assert {solver.deps.agent_id for solver in created} == set(ids)
+    await swarm.message_bus.post(ids[0], "first solver finding")
+    assert [finding.content for finding in await swarm.message_bus.check(ids[1])] == ["first solver finding"]
+    assert len(swarm.get_status()["agents"]) == 2
+    final = await running
+    assert final is not None and final.step_count == 2
+    assert final.cost_usd == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+async def test_strategy_receives_experiments_and_assigns_to_one_solver(tmp_path):
+    from backend.hypothesis_tracking import HypothesisTracker
+    from backend.tools.hypothesis import do_report_experiment
+
+    swarm = make_swarm(tmp_path, ["model", "model", "model"])
+    first, second, strategist = swarm._main_agent_ids
+    assert swarm.agent_roles[strategist] == "strategy_analysis"
+    solvers = {}
+    for agent_id in swarm._main_agent_ids:
+        solver = FakeSolver("model", [])
+        swarm._bind_solver(solver, agent_id, swarm.agent_roles[agent_id])
+        swarm.solvers[agent_id] = solver
+        swarm.agent_states[agent_id] = "running"
+        solvers[agent_id] = solver
+    await do_report_experiment(
+        HypothesisTracker(), swarm.message_bus, first, swarm.agent_roles[first],
+        hypothesis_id="h", claim="candidate layout", test_id="t1", outcome="progress",
+        observation="header matches", scope="local sample",
+    )
+    reports = await swarm.message_bus.check(strategist)
+    assert len(reports) == 1 and reports[0].event_type == "experiment_report"
+    assert "Unverified" in reports[0].content and "local sample" in reports[0].content
+    message = await solvers[strategist].deps.assign_experiment(second, "Test the alternate layout on the local sample")
+    assert "queued" in message
+    assert await swarm.message_bus.check(first) == []
+    assignments = await swarm.message_bus.check(second)
+    assert len(assignments) == 1 and assignments[0].event_type == "experiment_assignment"
+    assert "alternate layout" in assignments[0].content
+    assert "Only the strategy" in await solvers[first].deps.assign_experiment(second, "test")
+
+
+@pytest.mark.asyncio
+async def test_unregistered_hypotheses_prompt_update_without_claiming_stall(tmp_path):
+    from backend.hypothesis_tracking import HypothesisTracker
+
+    swarm = make_swarm(tmp_path, ["first", "second", "strategy"])
+    swarm.settings.hypothesis_review_interval_seconds = 0.05
+    solver = FakeSolver("first", [])
+    solver.hypothesis_tracker = HypothesisTracker()
+    swarm._bind_solver(solver, "first", "recon")
+    monitor = asyncio.create_task(swarm._monitor_hypotheses(solver))
+    try:
+        await asyncio.sleep(0.12)
+        update = await swarm.message_bus.check("first")
+        strategy = await swarm.message_bus.check("strategy")
+        assert any(item.event_type == "progress_request" and "not proof of a stall" in item.content for item in update)
+        assert any(item.event_type == "tracking_gap" for item in strategy)
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_strategy_restarts_on_new_evidence_while_solvers_are_active(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["first", "second", "strategy"], attempts=3)
+    first_strategy_turn = asyncio.Event()
+    second_strategy_turn = asyncio.Event()
+    release_workers = asyncio.Event()
+
+    class Worker(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            await release_workers.wait()
+            return result(BLOCKED)
+
+    class Strategy(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            self.calls += 1
+            (first_strategy_turn if self.calls == 1 else second_strategy_turn).set()
+            return result(GAVE_UP)
+
+    solvers = {"first": Worker("first", []), "second": Worker("second", []), "strategy": Strategy("strategy", [])}
+    monkeypatch.setattr(swarm, "_create_solver", lambda spec: solvers[spec])
+    running = asyncio.create_task(swarm.run())
+    try:
+        await asyncio.wait_for(first_strategy_turn.wait(), 1)
+        await swarm.message_bus.post_event("first", "finding", "A competing hypothesis has evidence")
+        await asyncio.wait_for(second_strategy_turn.wait(), 1)
+        assert not release_workers.is_set()
+    finally:
+        release_workers.set()
+        await asyncio.wait_for(running, 2)
+
+
+@pytest.mark.asyncio
+async def test_idle_strategy_releases_the_only_container_slot(tmp_path, monkeypatch):
+    import backend.sandbox as sandbox_module
+    from backend.sandbox import DockerSandbox
+
+    monkeypatch.setattr(sandbox_module, "_start_semaphore", asyncio.Semaphore(1))
+
+    class FakeContainer:
+        async def delete(self, force):
+            pass
+
+    async def start_container(self):
+        self._container = FakeContainer()
+
+    monkeypatch.setattr(DockerSandbox, "_start_container", start_container)
+    swarm = make_swarm(tmp_path, ["first", "second", "strategy"], attempts=3)
+    swarm.agent_states.update(first="starting", second="finished")
+    strategy_finished_turn = asyncio.Event()
+
+    class Strategy(FakeSolver):
+        def __init__(self):
+            super().__init__("strategy", [])
+            self.sandbox = DockerSandbox(image="unused", challenge_dir=str(tmp_path))
+
+        async def start(self):
+            await self.sandbox.start()
+
+        async def run_until_done_or_gave_up(self):
+            strategy_finished_turn.set()
+            return result(GAVE_UP)
+
+        async def stop(self):
+            await self.sandbox.stop()
+
+    strategy = Strategy()
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: strategy)
+    running = asyncio.create_task(swarm._run_solver("strategy"))
+    worker = DockerSandbox(image="unused", challenge_dir=str(tmp_path))
+    try:
+        await asyncio.wait_for(strategy_finished_turn.wait(), 1)
+        await asyncio.wait_for(worker.start(), 1)
+        assert swarm.agent_states["strategy"] == "waiting_for_evidence"
+    finally:
+        await worker.stop()
+        swarm.cancel_event.set()
+        await asyncio.wait_for(running, 1)
+    assert sandbox_module._capacity_in_use == 0
+
+
+def test_solver_factory_accepts_sdk_backend_arguments(tmp_path, monkeypatch):
+    from backend.agents.claude_solver import ClaudeSolver
+    from backend.agents.codex_solver import CodexSolver
+
+    monkeypatch.chdir(tmp_path)
+    swarm = make_swarm(tmp_path, ["claude-sdk/claude-opus-4-6", "codex/gpt-5.4"])
+    solvers = [swarm._create_solver(spec) for spec in swarm.model_specs]
+    try:
+        assert isinstance(solvers[0], ClaudeSolver)
+        assert isinstance(solvers[1], CodexSolver)
+        assert solvers[0].tracer.path != solvers[1].tracer.path
+    finally:
+        for solver in solvers:
+            solver.tracer.close()
+
+
+@pytest.mark.asyncio
 async def test_blocked_solver_does_not_cancel_sibling_that_finds_flag(tmp_path, monkeypatch):
     swarm = make_swarm(tmp_path, ["blocked-model", "winning-model"])
     solvers = {
@@ -150,6 +329,40 @@ async def test_solver_stops_at_per_model_attempt_limit(tmp_path, monkeypatch):
     assert final.status == GAVE_UP
     assert solver.calls == 3
     assert solver.bumps == 2
+
+
+@pytest.mark.asyncio
+async def test_cost_budget_includes_prior_sessions_for_the_same_agent(tmp_path):
+    swarm = make_swarm(tmp_path, ["model"], attempts=3)
+    swarm.settings.solver_max_cost_usd = 0.1
+    swarm.cost_tracker.by_agent["model"] = SimpleNamespace(cost_usd=0.12)
+    solver = FakeSolver("model", [result(GAVE_UP, cost=0.01)])
+    final, _ = await asyncio.wait_for(swarm._run_solver_loop(solver, "model"), 1)
+    assert final.status == BUDGET_EXHAUSTED
+    assert solver.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_quota_handoff_stops_detached_sandbox(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["codex/gpt-5.4"], attempts=1)
+
+    class Sandbox:
+        stopped = False
+
+        async def stop(self):
+            self.stopped = True
+
+    sandbox = Sandbox()
+    solver = FakeSolver("codex/gpt-5.4", [result(QUOTA_ERROR, steps=0, cost=0)])
+    solver.sandbox = sandbox
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: solver)
+
+    def fail_fallback(*_args, **_kwargs):
+        raise RuntimeError("fallback unavailable")
+
+    monkeypatch.setattr(swarm, "_create_pydantic_solver", fail_fallback)
+    await swarm.run()
+    assert sandbox.stopped
 
 
 @pytest.mark.asyncio
@@ -257,10 +470,13 @@ async def test_retry_auto_retrieval_requires_substantive_findings(
 
 
 @pytest.mark.asyncio
-async def test_zero_work_quota_handoff_does_not_consume_fallback_attempts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure_status", [QUOTA_ERROR, PROVIDER_UNAVAILABLE])
+async def test_zero_work_provider_handoff_does_not_consume_fallback_attempts(
+    tmp_path, monkeypatch, failure_status
+):
     original_spec = "claude-sdk/claude-opus-4-6"
     swarm = make_swarm(tmp_path, [original_spec], attempts=3)
-    original = FakeSolver(original_spec, [result(QUOTA_ERROR, steps=0, cost=0)])
+    original = FakeSolver(original_spec, [result(failure_status, steps=0, cost=0)])
     fallback = FakeSolver("bedrock/us.anthropic.claude-opus-4-6-v1", [result(GAVE_UP)])
     monkeypatch.setattr(ChallengeSwarm, "_create_solver", lambda self, spec: original)
 
@@ -625,6 +841,123 @@ async def test_rejected_candidate_starts_review_while_main_solver_continues(tmp_
 
 
 @pytest.mark.asyncio
+async def test_review_timeout_includes_startup(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"])
+    swarm.settings.hypothesis_review_timeout_seconds = 0.05
+    reviewer = FakeSolver("model", [])
+
+    async def stuck_start():
+        await asyncio.Event().wait()
+
+    reviewer.start = stuck_start
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: reviewer)
+    await asyncio.wait_for(swarm._review_hypothesis("model", "review"), 1)
+    assert reviewer.stopped
+
+
+@pytest.mark.asyncio
+async def test_candidate_verifier_startup_timeout_preserves_candidate(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    swarm.settings.candidate_verification_timeout_seconds = 0.05
+    proposer = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{candidate}")])
+    verifier = FakeSolver("model", [])
+
+    async def stuck_start():
+        await asyncio.Event().wait()
+
+    verifier.start = stuck_start
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: next(created))
+    final = await asyncio.wait_for(swarm.run(), 1)
+    assert final is not None and final.status == CANDIDATE_FOUND
+    assert proposer.stopped and verifier.stopped
+
+
+@pytest.mark.asyncio
+async def test_cancelling_swarm_stops_active_solver(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"])
+    entered = asyncio.Event()
+
+    class WaitingSolver(FakeSolver):
+        async def run_until_done_or_gave_up(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+    solver = WaitingSolver("model", [])
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: solver)
+    running = asyncio.create_task(swarm.run())
+    await asyncio.wait_for(entered.wait(), 1)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 1)
+    assert solver.stopped
+
+
+@pytest.mark.asyncio
+async def test_kill_cancels_verifier_waiting_in_startup(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    proposer = FakeSolver("model", [result(CANDIDATE_FOUND, flag="FLAG{candidate}")])
+    verifier = FakeSolver("model", [])
+    started = asyncio.Event()
+
+    async def stuck_start():
+        started.set()
+        await asyncio.Event().wait()
+
+    verifier.start = stuck_start
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: next(created))
+    running = asyncio.create_task(swarm.run())
+    await asyncio.wait_for(started.wait(), 1)
+    swarm.kill()
+    final = await asyncio.wait_for(running, 1)
+    assert final is not None and final.status == CANDIDATE_FOUND
+    assert proposer.stopped and verifier.stopped
+
+
+@pytest.mark.asyncio
+async def test_verifier_can_run_when_main_solver_fills_container_capacity(tmp_path, monkeypatch):
+    import backend.sandbox as sandbox_module
+    from backend.sandbox import DockerSandbox
+
+    monkeypatch.setattr(sandbox_module, "_start_semaphore", asyncio.Semaphore(1))
+    peak = []
+
+    class FakeContainer:
+        async def delete(self, force):
+            pass
+
+    async def start_container(self):
+        self._container = FakeContainer()
+        peak.append(sandbox_module._capacity_in_use)
+
+    monkeypatch.setattr(DockerSandbox, "_start_container", start_container)
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+
+    class SandboxSolver(FakeSolver):
+        def __init__(self, results):
+            super().__init__("model", results)
+            self.sandbox = DockerSandbox(image="unused", challenge_dir=str(tmp_path))
+
+        async def start(self):
+            await self.sandbox.start()
+
+        async def stop(self):
+            await self.sandbox.stop()
+            self.stopped = True
+
+    proposer = SandboxSolver([result(CANDIDATE_FOUND, flag="FLAG{candidate}")])
+    verifier = SandboxSolver([result(GAVE_UP)])
+    created = iter([proposer, verifier])
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: next(created))
+    final = await asyncio.wait_for(swarm.run(), 2)
+    assert final is not None and final.status == CANDIDATE_FOUND
+    assert proposer.stopped and verifier.stopped
+    assert peak == [1, 1]
+    assert sandbox_module._capacity_in_use == 0
+
+
+@pytest.mark.asyncio
 async def test_identical_intermediate_evidence_does_not_confirm_offcuts_candidate(tmp_path, monkeypatch):
     shared = ("historical receipt contains handoff_id; final authentication not tested",)
     candidate = SolverResult("FLAG{intermediate}", CANDIDATE_FOUND, "extracted field", 1, 0.01, "", evidence=shared)
@@ -635,6 +968,58 @@ async def test_identical_intermediate_evidence_does_not_confirm_offcuts_candidat
     assert final is not None and final.status == CANDIDATE_FOUND
     assert not swarm.candidate_registry.verified(candidate.flag)
     assert "independence" in final.findings_summary
+
+
+@pytest.mark.asyncio
+async def test_runtime_end_to_end_verifier_promotes_candidate(tmp_path, monkeypatch):
+    swarm = make_swarm(tmp_path, ["model"], attempts=1)
+    candidate = "FLAG{runtime-proof}"
+
+    class Sandbox:
+        async def read_file(self, path):
+            assert path == "/challenge/workspace/data-flow.json"
+            return json.dumps([
+                {
+                    "name": "verifier-input",
+                    "source": "artifact.bin",
+                    "location": "[0:16]",
+                    "transform": "none",
+                    "status": "observed",
+                }
+            ])
+
+        async def exec(self, command, timeout_s):
+            assert command == "python verify.py"
+            assert timeout_s == 120
+            return SimpleNamespace(exit_code=0, stdout=candidate, stderr="")
+
+    class VerifyingSolver(FakeSolver):
+        def __init__(self):
+            super().__init__("model", [])
+            self.sandbox = Sandbox()
+            self.verify_candidate = None
+
+        async def run_until_done_or_gave_up(self):
+            self.calls += 1
+            proof = await self.verify_candidate(
+                candidate,
+                "delivery",
+                "/challenge/workspace/data-flow.json",
+                "python verify.py",
+                "end-to-end",
+                "local",
+                120,
+            )
+            assert proof["verified"] is True
+            return result(CANDIDATE_FOUND, flag=candidate)
+
+    solver = VerifyingSolver()
+    monkeypatch.setattr(swarm, "_create_solver", lambda _spec: solver)
+    final = await asyncio.wait_for(swarm.run(), 2)
+    assert final is not None
+    assert final.status == VERIFIED
+    assert final.flag == candidate
+    assert final.verified_by == ("local:end-to-end",)
 
 
 @pytest.mark.asyncio

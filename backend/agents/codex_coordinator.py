@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
 import logging
 from typing import Any
 
+from backend.agents.codex_rpc import MAX_JSONRPC_LINE_BYTES, CodexRpcMixin
 from backend.agents.coordinator_core import (
     do_broadcast,
     do_bump_agent,
@@ -49,8 +49,6 @@ from backend.sdk_usage import CodexUsage
 from backend.submission_setup import CoordinatorTurnError
 
 logger = logging.getLogger(__name__)
-
-_rpc_counter = itertools.count(1)
 
 COORDINATOR_PROMPT = """\
 You are a CTF competition coordinator running for the ENTIRE duration of a live competition.
@@ -373,16 +371,13 @@ COORDINATOR_SHELL_TOOL = {
 }
 
 
-class CodexCoordinator:
+class CodexCoordinator(CodexRpcMixin):
     """Coordinator using Codex App Server JSON-RPC."""
 
     def __init__(self, deps: CoordinatorDeps, model: str = "gpt-5.4") -> None:
         self.deps = deps
         self.model = model
-        self._proc: asyncio.subprocess.Process | None = None
-        self._thread_id: str | None = None
-        self._pending_responses: dict[int, asyncio.Future] = {}
-        self._reader_task: asyncio.Task | None = None
+        self._init_rpc_transport()
         self._turn_done: asyncio.Event = asyncio.Event()
         self._turn_error: str | None = None
         self._turn_timeout_seconds = int(deps.settings.coordinator_decision_timeout_seconds)
@@ -393,6 +388,7 @@ class CodexCoordinator:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            limit=MAX_JSONRPC_LINE_BYTES,
         )
         self._reader_task = asyncio.create_task(self._read_loop())
 
@@ -432,7 +428,8 @@ class CodexCoordinator:
 
     async def turn(self, message: str) -> None:
         """Send a message and wait for the model to finish its turn."""
-        if not self._proc or not self._thread_id:
+        if not self._proc or getattr(self._proc, "returncode", None) is not None or not self._thread_id:
+            await self.stop()
             await self.start()
 
         self._turn_done.clear()
@@ -495,93 +492,74 @@ class CodexCoordinator:
         return self._turn_error
 
     async def stop(self) -> None:
-        if self._reader_task:
-            self._reader_task.cancel()
-        if self._proc:
-            try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except Exception:
-                self._proc.kill()
-            self._proc = None
+        await self._shutdown_rpc_transport("Codex coordinator transport stopped")
 
     # --- JSON-RPC transport ---
 
-    async def _rpc(self, method: str, params: dict | None = None) -> dict:
-        assert self._proc and self._proc.stdin
-        msg_id = next(_rpc_counter)
-        msg: dict[str, Any] = {"id": msg_id, "method": method}
-        if params:
-            msg["params"] = params
-
-        future: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
-        self._pending_responses[msg_id] = future
-
-        self._proc.stdin.write((json.dumps(msg) + "\n").encode())
-        await self._proc.stdin.drain()
-        try:
-            return await asyncio.wait_for(future, timeout=300)
-        finally:
-            self._pending_responses.pop(msg_id, None)
-
-    async def _respond_to_request(self, request_id: int, result: Any) -> None:
-        assert self._proc and self._proc.stdin
-        resp = {"id": request_id, "result": result}
-        self._proc.stdin.write((json.dumps(resp) + "\n").encode())
-        await self._proc.stdin.drain()
-
-    async def _send_notification(self, method: str, params: dict | None = None) -> None:
-        assert self._proc and self._proc.stdin
-        msg: dict[str, Any] = {"method": method}
-        if params:
-            msg["params"] = params
-        self._proc.stdin.write((json.dumps(msg) + "\n").encode())
-        await self._proc.stdin.drain()
-
     async def _read_loop(self) -> None:
         assert self._proc and self._proc.stdout
-        while True:
-            line = await self._proc.stdout.readline()
-            if not line:
-                self._turn_done.set()
-                break
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        try:
+            while True:
+                line = await self._proc.stdout.readline()
+                if not line:
+                    err = ConnectionError("Codex coordinator app-server exited unexpectedly")
+                    self._fail_pending(err)
+                    if not self._turn_done.is_set() and self._turn_error is None:
+                        self._turn_error = str(err)
+                    self._turn_done.set()
+                    break
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
-            msg_id = msg.get("id")
+                msg_id = msg.get("id")
 
-            # RPC response
-            if msg_id is not None and ("result" in msg or "error" in msg):
-                future = self._pending_responses.pop(msg_id, None)
-                if future and not future.done():
-                    if "error" in msg:
-                        future.set_exception(RuntimeError(f"Codex RPC error: {msg['error']}"))
-                    else:
-                        future.set_result(msg)
-                continue
+                # RPC response
+                if msg_id is not None and ("result" in msg or "error" in msg):
+                    future = self._pending_responses.pop(msg_id, None)
+                    if future and not future.done():
+                        if "error" in msg:
+                            future.set_exception(RuntimeError(f"Codex RPC error: {msg['error']}"))
+                        else:
+                            future.set_result(msg)
+                    continue
 
-            method = msg.get("method", "")
-            params = msg.get("params", {})
+                method = msg.get("method", "")
+                params = msg.get("params", {})
 
-            if self.deps.tracer and (method.startswith("item/") or method == "turn/completed"):
-                self.deps.tracer.event("codex_event", method=method, params=params)
+                if self.deps.tracer and (method.startswith("item/") or method == "turn/completed"):
+                    self.deps.tracer.event("codex_event", method=method, params=params)
 
-            # Dynamic tool call
-            if method == "item/tool/call" and msg_id is not None:
-                await self._handle_tool_call(msg_id, params)
+                # Dynamic tool call (non-blocking so _read_loop keeps processing RPC messages)
+                if method == "item/tool/call" and msg_id is not None:
+                    self._spawn_bg_task(self._handle_tool_call(msg_id, params))
 
-            # Turn completed
-            elif method == "turn/completed":
-                turn = params.get("turn", {})
-                if turn.get("status") == "failed":
-                    self._turn_error = str(turn.get("error", "unknown"))
-                self._turn_done.set()
-            elif method == "thread/tokenUsage/updated":
-                if not hasattr(self, "_usage_ledger"):
-                    self._usage_ledger = CodexUsage(self.deps.cost_tracker, f"coordinator:codex/{self.model}", self.model, "coordinator")
-                self._usage_ledger.observe(params)
+                # Reject unsupported server requests instead of deadlocking app-server
+                elif msg_id is not None and method:
+                    logger.warning("Codex coordinator rejecting unsupported server request: %s", method)
+                    self._spawn_bg_task(
+                        self._respond_error(msg_id, -32601, f"Unsupported server request: {method}")
+                    )
+
+                # Turn completed
+                elif method == "turn/completed":
+                    turn = params.get("turn", {})
+                    if turn.get("status") == "failed":
+                        self._turn_error = str(turn.get("error", "unknown"))
+                    self._turn_done.set()
+                elif method == "thread/tokenUsage/updated":
+                    if not hasattr(self, "_usage_ledger"):
+                        self._usage_ledger = CodexUsage(self.deps.cost_tracker, f"coordinator:codex/{self.model}", self.model, "coordinator")
+                    self._usage_ledger.observe(params)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Codex coordinator reader loop crashed: %s", exc)
+            self._fail_pending(exc)
+            if self._turn_error is None:
+                self._turn_error = f"Codex coordinator reader error: {exc}"
+            self._turn_done.set()
 
     async def _handle_tool_call(self, request_id: int, params: dict) -> None:
         tool_name = params.get("tool", "")

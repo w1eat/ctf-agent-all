@@ -164,7 +164,12 @@ async def do_submit_artifact(platform, sandbox, challenge_name: str, files: dict
                 raw = data.encode("utf-8") if isinstance(data, str) else data
                 if len(raw) > 50_000_000:
                     raise ValueError("Upload exceeds 50 MB")
-                destination = Path(directory) / str(index) / Path(path).name
+                from pathlib import PurePosixPath
+
+                safe_name = PurePosixPath(path).name
+                if not safe_name or safe_name in {".", ".."} or "\\" in safe_name:
+                    raise ValueError("Invalid upload filename")
+                destination = Path(directory) / str(index) / safe_name
                 destination.parent.mkdir()
                 destination.write_bytes(raw)
                 staged[name] = str(destination)
@@ -199,40 +204,112 @@ async def do_confirm_submission(
         return f"confirm_submission error: {e}", False
 
 
+def _is_blocked_ip(raw_ip: str) -> bool:
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in cgnat)
+    )
+
+
 def _is_internal_url(url: str) -> bool:
+    import socket
     from urllib.parse import urlparse
-    host = urlparse(url).hostname or ""
-    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"}:
         return True
-    if host.startswith("169.254.") or host.startswith("10.") or host.startswith("192.168."):
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
         return True
-    if host.startswith("172."):
-        try:
-            second_octet = int(host.split(".")[1])
-            if 16 <= second_octet <= 31:
-                return True
-        except (ValueError, IndexError):
-            pass
+    if host in {"localhost", "host.docker.internal", "metadata.google.internal"} or host.endswith(".local"):
+        return True
+    if _is_blocked_ip(host):
+        return True
+    # Reject obfuscated integer/hex/octal IPv4 literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1).
+    try:
+        if host.startswith("0x") or host.isdigit():
+            import ipaddress
+
+            int_val = int(host, 0)
+            if 0 <= int_val <= 0xFFFFFFFF:
+                return _is_blocked_ip(str(ipaddress.IPv4Address(int_val)))
+        if all(part.isdigit() or part.startswith("0x") for part in host.split(".")) and len(host.split(".")) <= 4:
+            packed = socket.inet_aton(host)
+            return _is_blocked_ip(socket.inet_ntoa(packed))
+    except (OSError, ValueError):
+        pass
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+    except OSError:
+        return False
+    for info in infos:
+        addr = info[4][0]
+        if isinstance(addr, str) and _is_blocked_ip(addr):
+            return True
     return False
 
 
 async def do_web_fetch(url: str, method: str = "GET", body: str = "") -> str:
-    if _is_internal_url(url):
+    import asyncio
+    from urllib.parse import urljoin
+
+    max_bytes = 256 * 1024
+    max_redirects = 5
+    current_url = url
+    if await asyncio.to_thread(_is_internal_url, current_url):
         return "Fetch error: access to internal/private networks is blocked."
     try:
         # verify=False: CTF challenge services often use self-signed certs
-        async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
-            resp = await client.request(
-                method,
-                url,
-                content=body or None,
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            text = resp.text
-            prefix = f"HTTP {resp.status_code} {resp.reason_phrase}\n{'─' * 40}\n"
-            if len(text) > 20_000:
-                text = text[:20_000] + f"\n... [truncated, total {len(resp.text)} bytes]"
-            return prefix + text
+        async with httpx.AsyncClient(verify=False, timeout=30.0, follow_redirects=False) as client:
+            for _ in range(max_redirects + 1):
+                async with client.stream(
+                    method,
+                    current_url,
+                    content=body or None,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                ) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
+                        next_url = urljoin(current_url, resp.headers["location"])
+                        if await asyncio.to_thread(_is_internal_url, next_url):
+                            return "Fetch error: redirect to internal/private network is blocked."
+                        current_url = next_url
+                        if resp.status_code == 303:
+                            method = "GET"
+                            body = ""
+                        continue
+                    chunks: list[bytes] = []
+                    total_read = 0
+                    truncated = False
+                    async for chunk in resp.aiter_bytes():
+                        remaining = max_bytes - total_read
+                        if remaining > 0:
+                            chunks.append(chunk[:remaining])
+                            total_read += min(len(chunk), remaining)
+                        if len(chunk) > remaining:
+                            truncated = True
+                            break
+                    text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+                    prefix = f"HTTP {resp.status_code} {resp.reason_phrase}\n{'─' * 40}\n"
+                    if len(text) > 20_000:
+                        text = text[:20_000] + f"\n... [truncated at 20000 chars, read {total_read} bytes]"
+                    elif truncated:
+                        text += f"\n... [truncated at {max_bytes} byte limit]"
+                    return prefix + text
+            return f"Fetch error: exceeded {max_redirects} redirects."
     except Exception as e:
         return f"Fetch error: {e}"
 
@@ -250,9 +327,14 @@ async def do_webhook_create() -> str:
 
 
 async def do_webhook_get_requests(uuid: str) -> str:
+    import re
+
+    cleaned = str(uuid).strip()
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", cleaned):
+        return "webhook_get_requests error: invalid webhook UUID format"
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(f"https://webhook.site/token/{uuid}/requests")
+            resp = await client.get(f"https://webhook.site/token/{cleaned}/requests")
             if resp.status_code != 200:
                 return f"webhook.site error: HTTP {resp.status_code}"
             data = resp.json()
@@ -306,9 +388,11 @@ def _has_valid_magic(data: bytes, mime_type: str) -> bool:
 
 async def do_view_image(sandbox, filename: str, use_vision: bool) -> tuple[bytes, str] | str:
     """Returns (image_bytes, media_type) on success, or error string."""
+    from pathlib import PurePosixPath
+
     # Strip leading path if model passes full container path
-    basename = Path(filename).name
-    ext = Path(basename).suffix.lower()
+    basename = PurePosixPath(filename).name
+    ext = PurePosixPath(basename).suffix.lower()
     mime_type = IMAGE_EXTS_FOR_VISION.get(ext)
     if not mime_type:
         return f"Not a supported image type: {filename}"

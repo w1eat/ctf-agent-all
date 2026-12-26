@@ -20,6 +20,10 @@ if TYPE_CHECKING:
 SubmitFn = Callable[[str], Coroutine[Any, Any, tuple[str, bool]]]
 ConfirmFn = Callable[[str], None]
 RejectFn = Callable[[str, str], Coroutine[Any, Any, None]]
+VerifyCandidateFn = Callable[
+    [str, str, str, str, str, str, int],
+    Coroutine[Any, Any, dict[str, Any]],
+]
 
 
 @dataclass
@@ -34,6 +38,7 @@ class SolverDeps:
     confirmed_flag: str | None = None
     message_bus: ChallengeMessageBus | None = None
     model_spec: str = ""
+    agent_id: str = ""
     role: str = ""
     submit_fn: SubmitFn | None = None  # Deduped flag submission via swarm
     confirmed_fn: ConfirmFn | None = None
@@ -41,8 +46,10 @@ class SolverDeps:
     no_submit: bool = False
     notify_coordinator: Callable[[str], Coroutine[Any, Any, None]] | None = None
     report_candidate: Callable[[str, str], Coroutine[Any, Any, str]] | None = None
+    verify_candidate: VerifyCandidateFn | None = None
     request_coordinator: Callable[[str], Coroutine[Any, Any, dict[str, str]]] | None = None
     check_coordinator_request: Callable[[str], Coroutine[Any, Any, Any]] | None = None
+    assign_experiment: Callable[[str, str], Coroutine[Any, Any, str]] | None = None
     analysis_gateway: Any | None = None
     knowledge_service: Any | None = None
     knowledge_query_budget: Any | None = None

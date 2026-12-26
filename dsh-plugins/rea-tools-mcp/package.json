@@ -1,0 +1,21 @@
+{
+  "name": "@local/rea-tools-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Registers the REA MCP servers (Windows and WSL) plus IDA, JADX, and Kali tool bridges as DeepSeek Harness tools.",
+  "type": "module",
+  "exports": {
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

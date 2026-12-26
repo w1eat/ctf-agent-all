@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     solver_coordinator_request_timeout_seconds: int = 300
     hypothesis_review_interval_seconds: int = 300  # 0 disables time-based review.
     hypothesis_review_timeout_seconds: int = 60
+    candidate_verification_timeout_seconds: int = 120
     solver_max_tool_steps_per_attempt: int = 160
     solver_max_cost_usd: float = 15.0
     flag_verification_quorum: int = 2
@@ -76,6 +77,7 @@ class Settings(BaseSettings):
     # Infra
     sandbox_image: str = "ctf-sandbox"
     max_concurrent_challenges: int = 10
+    max_running_containers: int = 0  # 0 derives the limit from challenges and solver count.
     max_attempts_per_challenge: int = 5
     container_memory_limit: str = "16g"
 
@@ -86,6 +88,7 @@ class Settings(BaseSettings):
         "solver_attempt_timeout_seconds",
         "solver_coordinator_request_timeout_seconds",
         "hypothesis_review_timeout_seconds",
+        "candidate_verification_timeout_seconds",
         "solver_max_tool_steps_per_attempt",
         "flag_verification_quorum",
         "writeup_timeout_seconds",
@@ -97,7 +100,7 @@ class Settings(BaseSettings):
             raise ValueError("must be a positive integer")
         return value
 
-    @field_validator("coordinator_decision_timeout_seconds", "coordinator_catalog_refresh_interval_seconds", "hypothesis_review_interval_seconds")
+    @field_validator("coordinator_decision_timeout_seconds", "coordinator_catalog_refresh_interval_seconds", "hypothesis_review_interval_seconds", "max_running_containers")
     @classmethod
     def non_negative_coordinator_timeout(cls, value: int) -> int:
         if value < 0:

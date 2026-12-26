@@ -191,7 +191,7 @@ def _trace_evidence(
             continue
         if finish.get("flag") != flag or finish.get("confirmed") is not True:
             continue
-        if finish.get("status") != "flag_found":
+        if finish.get("status") not in {"flag_found", "verified"}:
             continue
         if (start.get("run_id") or finish.get("run_id")) not in {None, "", run_id}:
             continue
@@ -236,9 +236,13 @@ def _run_scoped_traces(
             continue
         flag = str(finish.get("flag") or "")
         status = str(finish.get("status") or "")
-        if status not in {"flag_found", "candidate_found"}:
+        if status not in {"flag_found", "verified", "candidate_found"}:
             continue
-        source = "platform_confirmed" if status == "flag_found" and finish.get("confirmed") is True else "candidate_found"
+        source = (
+            "platform_confirmed"
+            if status in {"flag_found", "verified"} and finish.get("confirmed") is True
+            else "candidate_found"
+        )
         if not flag or flag != flag.strip() or not _material_available(snippets):
             skipped.append(f"{challenge_name}: trace 缺少精确 Flag 或解题证据")
             continue
@@ -301,6 +305,11 @@ def discover_candidates(
             verified_by = tuple(str(x) for x in record.get("verified_by") or ())
             if source == "independent_quorum" and len(set(verified_by)) < 2:
                 skipped.append(f"{meta.name}: 清单未保存独立复核来源，跳过")
+                continue
+            if source == "locally_verified" and not any(
+                item.startswith("local:") for item in verified_by
+            ):
+                skipped.append(f"{meta.name}: 清单未保存本地运行时验证来源，跳过")
                 continue
             previous = candidates.get((challenge_dir, flag))
             if previous and SOURCE_PRIORITY[previous.source] > SOURCE_PRIORITY[source]:
@@ -471,7 +480,7 @@ async def run_backfill(
             solver_result = SolverResult(
                 flag=candidate.flag,
                 status={"independent_quorum": "verified", "platform_confirmed": "flag_found",
-                        "candidate_found": "candidate_found"}[candidate.source],
+                        "locally_verified": "verified", "candidate_found": "candidate_found"}[candidate.source],
                 findings_summary=candidate.findings_summary,
                 step_count=0,
                 cost_usd=0.0,

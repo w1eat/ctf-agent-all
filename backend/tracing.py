@@ -19,7 +19,9 @@ from pathlib import Path
 
 
 def _sanitize(s: str) -> str:
-    return s.replace("/", "_").replace(" ", "_")
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", str(s or ""))
+    cleaned = cleaned.replace("..", "_").strip("._")
+    return cleaned[:120] or "unnamed"
 
 
 def _safe_run_id(run_id: str) -> str:
@@ -106,7 +108,17 @@ def run_text_log(run_id: str, stamp: str, log_dir: str = "logs"):
         return
     lock = threading.RLock()
     old_stdout, old_stderr = sys.stdout, sys.stderr
-    handler = logging.StreamHandler(output)
+
+    class _LockedFileProxy:
+        def write(self, data: str) -> int:
+            with lock:
+                return output.write(data)
+
+        def flush(self) -> None:
+            with lock:
+                output.flush()
+
+    handler = logging.StreamHandler(_LockedFileProxy())
     handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)-8s %(message)s", datefmt="%X"))
     logging.getLogger().addHandler(handler)
     sys.stdout = _TeeStream(old_stdout, output, lock)
@@ -169,9 +181,10 @@ class SolverTracer:
                  challenge_dir: str = "", run_id: str = "") -> None:
         Path(log_dir).mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d-%H%M%S")
-        self.path = str(Path(log_dir) / f"trace-{_sanitize(challenge_name)}-{_sanitize(model_id)}-{ts}.jsonl")
-        self._fh = open(self.path, "a")
+        self.path = str(Path(log_dir) / f"trace-{_sanitize(challenge_name)}-{_sanitize(model_id)}-{ts}-{uuid.uuid4().hex[:8]}.jsonl")
+        self._fh = open(self.path, "a", encoding="utf-8")
         atexit.register(self._close)
+        self.knowledge_snapshots: dict[str, str] = {}
         self.evidence_recorder = None
         self.evidence_log_path = ""
         if challenge_dir:
@@ -182,6 +195,7 @@ class SolverTracer:
 
     def close(self) -> None:
         """Explicitly close the trace file. Safe to call multiple times."""
+        atexit.unregister(self._close)
         if not self._fh.closed:
             try:
                 self._fh.close()
@@ -307,6 +321,7 @@ class CoordinatorTracer:
         atexit.register(self._close)
 
     def close(self) -> None:
+        atexit.unregister(self._close)
         with self._lock:
             if self._fh is None or self._fh.closed:
                 return
@@ -324,6 +339,8 @@ class CoordinatorTracer:
 
     @staticmethod
     def _clip(value: object, limit: int = 20000) -> str:
+        from backend.platforms.recipes import redact_sensitive_text
+
         if isinstance(value, str):
             text = value
         else:
@@ -331,7 +348,7 @@ class CoordinatorTracer:
                 text = json.dumps(value, ensure_ascii=False, default=str)
             except Exception:
                 text = str(value)
-        return text
+        return redact_sensitive_text(text)
 
     @staticmethod
     def _task_name() -> str | None:
@@ -384,9 +401,21 @@ class CoordinatorTracer:
             return
         self.event("llm_message", message_type=type(message).__name__, text=str(message))
 
+    @staticmethod
+    def _redact_obj(value: object) -> object:
+        from backend.platforms.recipes import redact_sensitive_text
+
+        if isinstance(value, str):
+            return redact_sensitive_text(value)
+        if isinstance(value, dict):
+            return {k: CoordinatorTracer._redact_obj(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [CoordinatorTracer._redact_obj(v) for v in value]
+        return value
+
     def turn_input(self, text: str) -> None:
         self.turn_id = uuid.uuid4().hex
-        self.event("turn_input", text=text)
+        self.event("turn_input", text=self._clip(text))
 
     def tool_call(self, tool_name: str, args: object, call_id: str | None = None) -> str:
         call_id = self.start_operation("tool", tool_name, call_id=call_id)
@@ -394,7 +423,7 @@ class CoordinatorTracer:
         return call_id
 
     def tool_result(self, tool_name: str, result: object, call_id: str | None = None) -> None:
-        self.event("tool_result", call_id=call_id, tool=tool_name, result=result)
+        self.event("tool_result", call_id=call_id, tool=tool_name, result=self._redact_obj(result))
         if call_id:
             self.end_operation(call_id, "completed")
 
@@ -404,7 +433,7 @@ class CoordinatorTracer:
         with self._lock:
             self._pending[call_id] = (name, time.monotonic())
             self.event("operation_started", call_id=call_id, kind=kind,
-                       operation=name, input=input_value, **fields)
+                       operation=name, input=self._redact_obj(input_value), **fields)
         return call_id
 
     def end_operation(self, call_id: str, status: str, *, output: object = None,
@@ -414,10 +443,10 @@ class CoordinatorTracer:
             self.event("operation_finished", call_id=call_id, status=status,
                        operation=pending[0] if pending else None,
                        duration_seconds=time.monotonic() - pending[1] if pending else None,
-                       output=output,
+                       output=self._redact_obj(output),
                        error_type=type(error).__name__ if error else None,
-                       error=str(error) if error else None,
-                       traceback="".join(traceback.format_exception(error)) if error else None,
+                       error=self._clip(str(error)) if error else None,
+                       traceback=self._clip("".join(traceback.format_exception(error))) if error else None,
                        **fields)
 
     def pending_operations(self) -> list[dict[str, object]]:
@@ -439,11 +468,11 @@ class CoordinatorTracer:
     ) -> None:
         self.event(
             "shell_result",
-            command=command,
+            command=self._clip(command),
             cwd=cwd,
             exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
+            stdout=self._clip(stdout),
+            stderr=self._clip(stderr),
             duration_seconds=round(duration_seconds, 3),
             timed_out=timed_out,
         )

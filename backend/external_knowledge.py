@@ -122,8 +122,12 @@ def _category(path: str, title: str) -> str:
         "crypto": ("crypto", "rsa", "aes", "密码", "加密"),
         "misc": ("misc", "隐写", "流量", "取证", "压缩包", "png", "音频"),
     }.items():
-        if any(marker in text for marker in markers):
-            return category
+        for marker in markers:
+            if marker.isascii():
+                if re.search(rf"(?<![a-z0-9]){re.escape(marker)}(?![a-z0-9])", text):
+                    return category
+            elif marker in text:
+                return category
     return ""
 
 
@@ -228,7 +232,7 @@ class ExternalKnowledge:
         self.snapshot_id = snapshot_id or self.current_id()
         self.snapshot = self.root / "snapshots" / self.snapshot_id if self.snapshot_id else None
         self.available = bool(self.snapshot and (self.snapshot / "index.sqlite3").is_file())
-        self._cache: dict[tuple[str, str, str, int], list[dict]] = {}
+        self._cache: dict[tuple[str, str, str, int, bool], list[dict]] = {}
 
     def current_id(self) -> str:
         path = self.root / "current.json"
@@ -239,16 +243,27 @@ class ExternalKnowledge:
 
     @staticmethod
     def _git(args: list[str], *, cwd: Path | None = None) -> str:
-        result = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=600)
+        hardened = [
+            "git",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "submodule.recurse=false",
+            *args,
+        ]
+        result = subprocess.run(hardened, cwd=cwd, check=True, capture_output=True, text=True, timeout=600)
         return result.stdout.strip()
 
     @classmethod
     def sync(cls, root: str | Path, *, ref: str = "main", source_url: str = SOURCE_URL) -> dict:
+        if not ref or ref.startswith("-") or any(ord(ch) < 32 or ch.isspace() for ch in ref):
+            raise ValueError(f"Invalid git ref: {ref!r}")
+        if not source_url or source_url.startswith("-"):
+            raise ValueError(f"Invalid git source URL: {source_url!r}")
         root = Path(root).resolve()
         root.mkdir(parents=True, exist_ok=True)
         known_commit = ref.lower() if re.fullmatch(r"[0-9a-fA-F]{40}", ref) else ""
         if ref == "main":
-            remote_head = cls._git(["ls-remote", "--heads", source_url, ref])
+            remote_head = cls._git(["ls-remote", "--heads", "--", source_url, ref])
             known_commit = remote_head.split()[0] if remote_head else ""
         if known_commit and (root / "snapshots" / f"{known_commit}-v{INDEX_VERSION}" / "index.sqlite3").is_file():
             return cls._publish_current(root, known_commit, source_url)
@@ -259,11 +274,11 @@ class ExternalKnowledge:
             building.mkdir()
             if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
                 cls._git(["init", str(repo)])
-                cls._git(["remote", "add", "origin", source_url], cwd=repo)
+                cls._git(["remote", "add", "origin", "--", source_url], cwd=repo)
                 cls._git(["fetch", "--depth=1", "origin", ref], cwd=repo)
                 cls._git(["checkout", "--detach", "FETCH_HEAD"], cwd=repo)
             else:
-                cls._git(["clone", "--depth=1", "--branch", ref, source_url, str(repo)])
+                cls._git(["clone", "--depth=1", "--branch", ref, "--", source_url, str(repo)])
             commit = cls._git(["rev-parse", "HEAD"], cwd=repo)
             snapshot_id = f"{commit}-v{INDEX_VERSION}"
             target = root / "snapshots" / snapshot_id
@@ -300,7 +315,7 @@ class ExternalKnowledge:
                 CREATE TABLE diagnostics (path TEXT NOT NULL, detail TEXT NOT NULL);
                 CREATE INDEX idx_chunks_document ON chunks(document_id, start_line);
             """)
-            old = _connect_readonly(previous.snapshot / "index.sqlite3") if previous.available else None
+            old = _connect_readonly(previous.snapshot / "index.sqlite3") if previous.available and previous.snapshot else None
             try:
                 files = sorted(p for p in source.rglob("*") if p.is_file() and not any(part in _SKIP_DIRS for part in p.relative_to(source).parts))
                 nav_tags = _navigation_tags(source)
@@ -322,9 +337,9 @@ class ExternalKnowledge:
                                         int(content is not None), author, original_url, license_name))
                     if content is None:
                         continue
-                    cached = old.execute("SELECT sha256 FROM documents WHERE id=?", (doc_id,)).fetchone() if old else None
+                    cached = old.execute("SELECT sha256 FROM documents WHERE id=?", (doc_id,)).fetchone() if old is not None else None
                     sections = ([(r["start_line"], r["end_line"], r["heading"], r["body"]) for r in old.execute("SELECT * FROM chunks WHERE document_id=? ORDER BY start_line", (doc_id,))]
-                                if cached and cached["sha256"] == sha else _chunks(content, rel))
+                                if old is not None and cached and cached["sha256"] == sha else _chunks(content, rel))
                     for start, end, heading, body in sections:
                         if not body.strip():
                             continue
@@ -345,7 +360,7 @@ class ExternalKnowledge:
 
     def status(self) -> dict:
         result = {"available": self.available, "snapshot_id": self.snapshot_id}
-        if self.available:
+        if self.available and self.snapshot is not None:
             with closing(_connect_readonly(self.snapshot / "index.sqlite3")) as db, db:
                 result.update(documents=db.execute("SELECT count(*) FROM documents").fetchone()[0],
                               chunks=db.execute("SELECT count(*) FROM chunks").fetchone()[0],
@@ -360,7 +375,7 @@ class ExternalKnowledge:
 
     def search(self, query: str, *, category: str = "", kind: str = "", limit: int = 5,
                expand: bool = True) -> list[dict]:
-        if not self.available or not query.strip():
+        if not self.available or self.snapshot is None or not query.strip():
             return []
         limit = min(max(int(limit), 1), MAX_RESULT_COUNT)
         key = (query, category, kind, limit, expand)
@@ -458,7 +473,7 @@ class ExternalKnowledge:
         return out
 
     def read(self, document_id: str, *, start_line: int = 1, line_count: int = 120, char_offset: int = 0) -> dict:
-        if not self.available:
+        if not self.available or self.snapshot is None:
             raise ValueError("External knowledge snapshot unavailable")
         start_line = max(1, int(start_line))
         line_count = min(max(1, int(line_count)), MAX_READ_LINES)
@@ -506,22 +521,27 @@ class ExternalKnowledge:
         import asyncio
         import shlex
 
-        if not self.available:
+        if not self.available or self.snapshot is None:
             raise ValueError("External knowledge snapshot unavailable")
+        snapshot_dir = self.snapshot
         ids = list(dict.fromkeys([document_id, *(extra_document_ids or [])]))
         if len(ids) > MAX_STAGE_FILES:
             raise ValueError("Too many files in one knowledge bundle")
         files = []
         total = 0
-        with closing(_connect_readonly(self.snapshot / "index.sqlite3")) as db, db:
+        with closing(_connect_readonly(snapshot_dir / "index.sqlite3")) as db, db:
             for item_id in ids:
                 doc = self._document(db, item_id)
                 rel = PurePosixPath(doc["path"])
                 if rel.is_absolute() or ".." in rel.parts:
                     raise ValueError("Unsafe knowledge path")
-                host = self.snapshot / "source" / doc["path"]
-                if host.is_symlink() or any(part.is_symlink() for part in host.parents if part != self.snapshot.parent):
+                source_root = snapshot_dir / "source"
+                host = source_root / doc["path"]
+                check_chain = [source_root.joinpath(*rel.parts[:idx]) for idx in range(1, len(rel.parts) + 1)]
+                if any(part.is_symlink() or part.is_junction() for part in check_chain):
                     raise ValueError("Knowledge symlink rejected")
+                if not host.resolve().is_relative_to(source_root.resolve()):
+                    raise ValueError("Knowledge path escaped snapshot source")
                 raw = await asyncio.to_thread(host.read_bytes)
                 if _digest(raw) != doc["sha256"]:
                     raise ValueError("Knowledge snapshot file hash mismatch")

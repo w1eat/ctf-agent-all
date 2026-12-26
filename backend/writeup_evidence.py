@@ -141,9 +141,12 @@ def _validate_media(content: bytes, suffix: str) -> None:
                 break
         if not saw_data or not ended:
             raise ValueError("Incomplete PNG data")
-    if suffix in {".jpg", ".jpeg"} and not content.endswith(b"\xff\xd9"):
+    if suffix in {".jpg", ".jpeg"} and b"\xff\xd9" not in content:
         raise ValueError("Incomplete JPEG artifact")
-    if suffix == ".mp3" and not (content.startswith(b"ID3") or (len(content) > 1 and content[0] == 255 and content[1] & 224 == 224)):
+    if suffix == ".mp3" and not (
+        (content.startswith(b"ID3") and len(content) >= 10)
+        or (len(content) > 1 and content[0] == 255 and content[1] & 224 == 224)
+    ):
         raise ValueError("Invalid MP3 artifact")
 
 
@@ -156,7 +159,7 @@ def store_artifact(
         raise ValueError("Unsupported evidence artifact type")
     _validate_media(content, suffix)
     if MEDIA_TYPES[suffix].startswith(("text/", "application/")):
-        content = redact(content.decode("utf-8"), MAX_ARTIFACT_BYTES).encode("utf-8")
+        content = redact(content.decode("utf-8", errors="replace"), MAX_ARTIFACT_BYTES).encode("utf-8")
     digest = hashlib.sha256(content).hexdigest()
     # A bounded filename keeps links usable; its directory is content addressed.
     clean_name = re.sub(r"[^\w.\-]", "_", Path(name).name, flags=re.UNICODE)[-100:]

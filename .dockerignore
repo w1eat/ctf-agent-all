@@ -3,7 +3,9 @@
 sandbox/*
 !sandbox/Dockerfile.sandbox
 !sandbox/*.lock
-!sandbox/*.py
+!sandbox/ctf-tools-check.py
+!sandbox/mobile-device-check.py
+!sandbox/smoke.py
 !sandbox/tool-manifest.json
 !sandbox/fixtures/
 sandbox/fixtures/*

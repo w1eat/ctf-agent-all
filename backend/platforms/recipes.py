@@ -265,7 +265,9 @@ def submission_recipe_issue(recipe: PlatformRecipe | None, origin: str) -> str |
         if "{submission_id}" not in url or "{submission_id}" not in target or not pattern:
             return "Tracking requires an observed receipt ID pattern and ID-specific URL and target"
         parsed = urlparse(url)
-        if (parsed.scheme, parsed.netloc) != (expected.scheme, expected.netloc):
+        if (parsed.scheme.casefold(), parsed.netloc.casefold()) != (
+            expected.scheme.casefold(), expected.netloc.casefold()
+        ):
             return "Tracking URL must stay on the configured platform origin"
         try:
             if re.compile(pattern).groups != 1:
@@ -285,8 +287,8 @@ def submission_recipe_issue(recipe: PlatformRecipe | None, origin: str) -> str |
     if not navigations or not any("{challenge_id}" in str(url) for _, url in navigations):
         return "Submit recipe needs a challenge-specific navigate step with {challenge_id}"
     if any(
-        (urlparse(str(url)).scheme, urlparse(str(url)).netloc)
-        != (expected.scheme, expected.netloc)
+        (urlparse(str(url)).scheme.casefold(), urlparse(str(url)).netloc.casefold())
+        != (expected.scheme.casefold(), expected.netloc.casefold())
         for _, url in navigations
     ):
         return "Submit recipe navigation must stay on the configured platform origin"
@@ -335,12 +337,19 @@ def submission_recipe_issue(recipe: PlatformRecipe | None, origin: str) -> str |
 
 
 def redact_sensitive_text(value: str) -> str:
-    """Remove common auth material before writing browser evidence or recipes."""
-    value = re.sub(r"(?i)(authorization|cookie|set-cookie|token|password)\s*[:=]\s*[^,\r\n]+", r"\1=<redacted>", value)
+    """Remove common auth material without corrupting surrounding JSON delimiters."""
+    # Match quoted JSON/key-value secrets first without consuming closing quotes/braces.
     value = re.sub(
-        r'''(?i)(["']?(?:authorization|cookie|set-cookie|token|password)["']?\s*[:=]\s*["']?)[^,\s"'}]+''',
-        r"\1<redacted>",
+        r'''(?i)(["']\b(?:authorization|cookie|set-cookie|token|password|x-api-key|api_key|secret|csrf|jwt)\b["']\s*[:=]\s*["'])[^"'\r\n]+(["'])''',
+        r"\1<redacted>\2",
         value,
     )
-    value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer <redacted>", value)
+    # Match unquoted header/query/assignment values, stopping before JSON/delimiter chars.
+    value = re.sub(
+        r"""(?i)\b(authorization|cookie|set-cookie|token|password|x-api-key|api_key|secret)\b(\s*[:=]\s*)(?!["'<])[^\s,"'}\]\r\n&]+(?:\s+[A-Za-z0-9._-]+)?""",
+        r"\1\2<redacted>",
+        value,
+    )
+    value = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer <redacted>", value)
+    value = re.sub(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b", "<redacted-key>", value)
     return value

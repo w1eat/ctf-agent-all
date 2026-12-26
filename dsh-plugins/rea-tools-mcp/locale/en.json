@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "REA Analysis Tools",
+    "description": "Registers IDA (idalib), headless JADX, and the remote Kali tool server as model tools; REA itself stays on its CLI plus the installed reverse-engineer-anything skill because its MCP schema would cost about 227k tokens per request."
+  }
+}

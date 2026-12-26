@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "REA 逆向分析工具",
+    "description": "接入 IDA（idalib）、无界面 JADX 与远程 Kali 工具服务；REA 本体改用其 CLI 加已安装的 reverse-engineer-anything 技能，因为 REA 的 MCP schema 每次请求约需 22.7 万 token。"
+  }
+}

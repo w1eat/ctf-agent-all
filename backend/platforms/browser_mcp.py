@@ -211,20 +211,21 @@ class BrowserMCPClient:
         self.tracer: Any | None = None
 
     async def start(self, *, parent_call_id: str | None = None) -> None:
-        call_id = self.tracer.start_operation("mcp_lifecycle", "playwright.start",
-                                              {"command": self.command, "args": self.command_args},
-                                              session_state="started" if self._session else "stopped",
-                                              parent_call_id=parent_call_id) if self.tracer else None
+        tracer = self.tracer
+        call_id = tracer.start_operation("mcp_lifecycle", "playwright.start",
+                                         {"command": self.command, "args": self.command_args},
+                                         session_state="started" if self._session else "stopped",
+                                         parent_call_id=parent_call_id) if tracer else None
         try:
             await self._command("start")
         except BaseException as exc:
-            if call_id:
-                self.tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
-                                          error=exc, session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                                     error=exc, session_state="started" if self._session else "stopped")
             raise
         else:
-            if call_id:
-                self.tracer.end_operation(call_id, "completed", session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "completed", session_state="started" if self._session else "stopped")
 
     async def _command(self, kind: str) -> None:
         """Ask the owner task to establish, cycle, or drop the MCP connection.
@@ -254,6 +255,15 @@ class BrowserMCPClient:
                 await asyncio.wait_for(asyncio.shield(ready), timeout=limit)
             except TimeoutError:
                 self._last_error = f"Playwright MCP {kind} timed out after {limit:g}s"
+                stuck = self._owner_task
+                self._owner_task = None
+                self._reset_session()
+                if stuck is not None and not stuck.done():
+                    stuck.cancel()
+                    try:
+                        await asyncio.wait_for(asyncio.gather(stuck, return_exceptions=True), timeout=5.0)
+                    except TimeoutError:
+                        pass
                 raise
             if kind == "stop":
                 task, self._owner_task = self._owner_task, None
@@ -296,7 +306,8 @@ class BrowserMCPClient:
             except BaseException as exc:
                 self._owner_error = exc
                 self._reset_session()
-                _settle(ready, exc)
+                target_future = pending[1] if pending is not None and not pending[1].done() else ready
+                _settle(target_future, exc)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
 
@@ -316,6 +327,27 @@ class BrowserMCPClient:
         self._last_error = ""
         logger.info("Playwright MCP connected using %s", params.command)
 
+    @staticmethod
+    def _sanitized_child_env() -> dict[str, str]:
+        """Strip host LLM/CTFd/cloud credentials before spawning Playwright MCP."""
+        blocked_suffixes = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASS")
+        blocked_prefixes = (
+            "ANTHROPIC_", "OPENAI_", "DEEPSEEK_", "GEMINI_", "CTFD_",
+            "AWS_", "AZURE_OPENAI_", "OPENCODE_ZEN_",
+        )
+        blocked_exact = {"API_KEY", "AUTH_TOKEN", "ACCESS_TOKEN"}
+        clean: dict[str, str] = {}
+        for key, val in os.environ.items():
+            upper = key.upper()
+            if (
+                upper in blocked_exact
+                or upper.endswith(blocked_suffixes)
+                or upper.startswith(blocked_prefixes)
+            ):
+                continue
+            clean[key] = val
+        return clean
+
     def _server_params(self) -> StdioServerParameters:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.download_dir.mkdir(parents=True, exist_ok=True)
@@ -331,23 +363,24 @@ class BrowserMCPClient:
             args.extend(["--output-dir", str(self.download_dir)])
         if self.headless and "--headless" not in args:
             args.append("--headless")
-        return StdioServerParameters(command=command, args=args, env=dict(os.environ))
+        return StdioServerParameters(command=command, args=args, env=self._sanitized_child_env())
 
     async def restart(self, *, parent_call_id: str | None = None) -> None:
         """Restart the MCP transport and browser context after a disconnect."""
-        call_id = self.tracer.start_operation("mcp_lifecycle", "playwright.restart",
-                                              session_state="started" if self._session else "stopped",
-                                              parent_call_id=parent_call_id) if self.tracer else None
+        tracer = self.tracer
+        call_id = tracer.start_operation("mcp_lifecycle", "playwright.restart",
+                                         session_state="started" if self._session else "stopped",
+                                         parent_call_id=parent_call_id) if tracer else None
         try:
             await self._command("restart")
         except BaseException as exc:
-            if call_id:
-                self.tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
-                                          error=exc, session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                                     error=exc, session_state="started" if self._session else "stopped")
             raise
         else:
-            if call_id:
-                self.tracer.end_operation(call_id, "completed", session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "completed", session_state="started" if self._session else "stopped")
 
     def status(self) -> dict[str, Any]:
         return {
@@ -400,20 +433,21 @@ class BrowserMCPClient:
         return None
 
     async def call(self, name: str, arguments: dict[str, Any] | None = None) -> str:
-        call_id = self.tracer.start_operation("mcp_tool", name, arguments,
-                                              session_state="started" if self._session else "stopped") if self.tracer else None
+        tracer = self.tracer
+        call_id = tracer.start_operation("mcp_tool", name, arguments,
+                                         session_state="started" if self._session else "stopped") if tracer else None
         try:
             result = await self._call_inner(name, arguments, trace_call_id=call_id)
         except BaseException as exc:
-            if call_id:
-                self.tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
-                                          error=exc, session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                                     error=exc, session_state="started" if self._session else "stopped")
             raise
         else:
-            if call_id:
+            if tracer and call_id:
                 status = "error" if result.startswith("Playwright MCP error:") else "completed"
-                self.tracer.end_operation(call_id, status, output=result,
-                                          session_state="started" if self._session else "stopped")
+                tracer.end_operation(call_id, status, output=result,
+                                     session_state="started" if self._session else "stopped")
             return result
 
     async def _call_inner(self, name: str, arguments: dict[str, Any] | None = None,
@@ -531,10 +565,10 @@ class BrowserMCPClient:
                 resource = getattr(item, "resource", None)
                 resource_text = getattr(resource, "text", None)
                 if resource_text:
-                    parts.append(str(resource_text))
+                    parts.append(redact_sensitive_text(str(resource_text)))
         structured = getattr(result, "structured_content", None)
         if not parts and structured is not None:
-            parts.append(json.dumps(structured, ensure_ascii=True, default=str))
+            parts.append(redact_sensitive_text(json.dumps(structured, ensure_ascii=True, default=str)))
         if BrowserMCPClient._result_is_error(result):
             parts.insert(0, "ERROR")
         return "\n".join(parts) or "(no output)"
@@ -547,19 +581,20 @@ class BrowserMCPClient:
         return [spec for name, spec in self._tool_specs.items() if name != "browser_close"]
 
     async def close(self, *, parent_call_id: str | None = None) -> None:
-        call_id = self.tracer.start_operation("mcp_lifecycle", "playwright.close",
-                                              session_state="started" if self._session else "stopped",
-                                              parent_call_id=parent_call_id) if self.tracer else None
+        tracer = self.tracer
+        call_id = tracer.start_operation("mcp_lifecycle", "playwright.close",
+                                         session_state="started" if self._session else "stopped",
+                                         parent_call_id=parent_call_id) if tracer else None
         try:
             await self._close_inner()
         except BaseException as exc:
-            if call_id:
-                self.tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
-                                          error=exc, session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                                     error=exc, session_state="started" if self._session else "stopped")
             raise
         else:
-            if call_id:
-                self.tracer.end_operation(call_id, "completed", session_state="started" if self._session else "stopped")
+            if tracer and call_id:
+                tracer.end_operation(call_id, "completed", session_state="started" if self._session else "stopped")
 
     async def _close_inner(self) -> None:
         await self._command("stop")
@@ -706,8 +741,9 @@ class BrowserAutoPlatformAdapter:
                 logger.warning("Could not restore catalog entry: %s", exc)
 
     async def discover(self) -> PlatformProfile:
-        await self.browser.call("browser_navigate", {"url": self.base_url})
-        snapshot = await self.browser.call("browser_snapshot", {})
+        async with self._browser_action_lock:
+            await self.browser.call("browser_navigate", {"url": self.base_url})
+            snapshot = await self.browser.call("browser_snapshot", {})
         authenticated = not any(marker in snapshot.lower() for marker in ("sign in", "log in", "登录"))
         return PlatformProfile(
             name="browser-auto",
@@ -1527,6 +1563,8 @@ class BrowserAutoPlatformAdapter:
         """Fetch with a short-lived in-MCP Bearer, never returning the credential."""
         page_url, list_url = self._platform_attachment_urls(bundle)
         if not list_url:
+            if self.browser._check_url(candidate.source_url):
+                return "ERROR: attachment origin is not allowed"
             # Other supported platforms may authorize downloads with cookies.
             # The verified NoCTF route below never falls back to cookie-only fetch.
             function = f"""async () => {{
@@ -1838,7 +1876,7 @@ class BrowserAutoPlatformAdapter:
         if download_dir not in source.parents:
             raise RuntimeError("download_artifact_outside_staging: download is outside the configured staging directory")
         filename = self._safe_filename(candidate.name)
-        digest, byte_count = self.state.sha256_file(source)
+        digest, byte_count = await asyncio.to_thread(self.state.sha256_file, source)
         expected_size, expected_sha256 = self._expected_attachment(candidate)
         if byte_count <= 0:
             raise RuntimeError("download_artifact_invalid: downloaded attachment is empty")
@@ -1860,7 +1898,7 @@ class BrowserAutoPlatformAdapter:
         destination = (destination_dir / filename).resolve()
         if destination_dir.resolve() not in destination.parents:
             raise RuntimeError("download_artifact_invalid_filename: invalid download filename")
-        if destination.is_file() and self.state.sha256_file(destination)[0] != digest:
+        if destination.is_file() and (await asyncio.to_thread(self.state.sha256_file, destination))[0] != digest:
             quarantine = (self.state.path.parent / "attachment-conflicts" / self.state.run_id
                           / self._slug(bundle.name) / f"{uuid.uuid4().hex}-{filename}")
             quarantine.parent.mkdir(parents=True, exist_ok=True)
@@ -1904,7 +1942,7 @@ class BrowserAutoPlatformAdapter:
         )
         saved_path = self._verified_saved_path(bundle, candidate, saved)
         if saved_path is not None:
-            digest, byte_count = self.state.sha256_file(saved_path)
+            digest, byte_count = await asyncio.to_thread(self.state.sha256_file, saved_path)
             return AttachmentArtifact(candidate.attachment_id, saved_path.name,
                                       saved_path.relative_to(self._directories[bundle.name]).as_posix(),
                                       digest, byte_count)
@@ -1963,10 +2001,14 @@ class BrowserAutoPlatformAdapter:
                         if str(fetch_result).startswith(("ERROR", "Playwright MCP error", "Browser tool")):
                             raise RuntimeError(str(fetch_result))
                         staged_path = self.browser.download_dir / staged_name
-                        if not staged_path.is_file():
+                        is_noctf_route = bool(self._platform_attachment_urls(bundle)[1])
+                        if staged_path.is_file():
+                            source = staged_path
+                        elif not is_noctf_route:
+                            source = await self._wait_for_download(before, candidate, staged_name, timeout)
+                        if source is None or not source.is_file():
                             raise FileNotFoundError("download_artifact_not_found: authenticated staging file missing")
-                        source = staged_path
-                        authenticated_staged = bool(self._platform_attachment_urls(bundle)[1])
+                        authenticated_staged = True
                     elif has_ui_route:
                         if not self._expected_attachment(candidate)[1]:
                             raise RuntimeError("attachment_unverifiable: UI-only download requires SHA-256")
@@ -2229,15 +2271,15 @@ class BrowserAutoPlatformAdapter:
         if recipe.kind != "flag":
             raise RuntimeError(f"This challenge uses a {recipe.kind} workflow, not a flag workflow")
         assert recipe is not None
+        normalized = flag.strip()
         async with self._browser_action_lock:
-            await self._execute_recipe(recipe, challenge_id=route_id, flag=flag, purpose="submit")
+            await self._execute_recipe(recipe, challenge_id=route_id, flag=normalized, purpose="submit")
             snapshot = await self._checked_recipe_browser_call("browser_snapshot", {})
             if bundle is not None:
-                await self._archive_submission_evidence(bundle, flag.strip(), snapshot)
+                await self._archive_submission_evidence(bundle, normalized, snapshot)
         lowered = snapshot.casefold()
         success = [marker for marker in recipe.success_markers if marker.casefold() in lowered]
         failure = [marker for marker in recipe.failure_markers if marker.casefold() in lowered]
-        normalized = flag.strip()
         self._pending_submissions[challenge_id] = PendingSubmission(
             flag=normalized,
             submitted_at=time.time(),
@@ -2709,7 +2751,8 @@ class BrowserAutoPlatformAdapter:
             raise ValueError("Invalid submission ID")
         if not record and not submission_id:
             return SubmissionResult(status="unknown", display="No recorded artifact submission.")
-        submission_id = submission_id or record["submission_id"]
+        if not submission_id and record is not None:
+            submission_id = str(record["submission_id"])
         if (not recipe or not recipe.tracking or not submission_id
                 or submission_recipe_issue(recipe, self.base_url)):
             return SubmissionResult(status="unknown", display=(
@@ -2802,6 +2845,8 @@ class BrowserAutoPlatformAdapter:
     async def confirm_submission(
         self, challenge_id: str, flag: str, accepted: bool, reason: str
     ) -> SubmissionResult:
+        if getattr(self, "allow_submit", True) is False:
+            raise RuntimeError("Flag submission confirmation is disabled because --no-submit is set.")
         pending = self._pending_submissions.get(challenge_id)
         normalized = flag.strip()
         reason = reason.strip()
@@ -2939,13 +2984,13 @@ class BrowserAutoPlatformAdapter:
                     raise RuntimeError(f"Missing upload: {name}")
                 await self._checked_recipe_browser_call("browser_file_upload", {"paths": [uploads[name]]})
             elif action == "fill":
-                fields = data.get("fields", [])
-                if not fields:
+                fill_fields = data.get("fields", [])
+                if not fill_fields:
                     raise RuntimeError("Recipe fill step has no fields")
                 await self._checked_recipe_browser_call("browser_snapshot", {})
                 resolved = [
                     {**field, "value": flag if field.get("value") == "{flag}" else field.get("value")}
-                    for field in fields
+                    for field in fill_fields
                 ]
                 await self._checked_recipe_browser_call("browser_fill_form", {"fields": resolved})
             elif action == "wait_for":

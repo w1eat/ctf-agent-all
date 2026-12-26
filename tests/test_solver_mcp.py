@@ -439,8 +439,9 @@ async def test_connects_to_existing_streamable_http_server(tmp_path: Path, monke
     seen = []
 
     @asynccontextmanager
-    async def transport(url, headers=None):
-        seen.append((url, headers))
+    async def transport(url, *, http_client=None, terminate_on_close=True):
+        headers = dict(http_client.headers) if http_client is not None else {}
+        seen.append((url, headers.get("x-test")))
         yield object(), object(), lambda: None
         seen.append("closed")
 
@@ -463,7 +464,7 @@ async def test_connects_to_existing_streamable_http_server(tmp_path: Path, monke
     await gateway.start()
     assert gateway.connections["ida"].state == "ready"
     await gateway.close()
-    assert seen == [("http://localhost:9000/mcp", {"X-Test": "yes"}), "closed"]
+    assert seen == [("http://localhost:9000/mcp", "yes"), "closed"]
 
 
 @pytest.mark.asyncio

@@ -68,15 +68,20 @@ async def do_coordinator_shell(
     exit_code: int | None = None
     timed_out = False
     try:
-        options = {
-            "cwd": workdir,
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-        }
         if os.name == "nt":
-            process = await asyncio.create_subprocess_exec(*_powershell_command(command), **options)
+            process = await asyncio.create_subprocess_exec(
+                *_powershell_command(command),
+                cwd=workdir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
         else:
-            process = await asyncio.create_subprocess_shell(command, **options)
+            process = await asyncio.create_subprocess_shell(
+                command,
+                cwd=workdir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
         communicate = process.communicate()
         if timeout:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(communicate, timeout=timeout)
@@ -266,12 +271,8 @@ async def do_spawn_swarm(deps: CoordinatorDeps, challenge_name: str) -> str:
 
     from backend.agents.swarm import ChallengeSwarm
 
-    if deps.analysis_gateway:
-        await deps.analysis_gateway.register_challenge(
-            challenge_name, deps.challenge_dirs[challenge_name]
-        )
-
-    # Preparation and gateway registration await other tasks; recheck before reserving a slot.
+    # Preparation awaits other tasks; recheck capacity/locks BEFORE registering gateway resources
+    # so early exits never leak JADX/IDA/REA leases.
     if callable(is_locked) and is_locked(challenge_name):
         return f"Challenge '{challenge_name}' is locked; wait for the platform to unlock it."
     if notice := _existing_result_notice(deps, challenge_name):
@@ -280,6 +281,26 @@ async def do_spawn_swarm(deps: CoordinatorDeps, challenge_name: str) -> str:
         return f"Swarm still running for {challenge_name}"
     if len(deps.swarms) >= deps.max_concurrent_challenges:
         return f"At capacity ({len(deps.swarms)}/{deps.max_concurrent_challenges} challenges running). Wait for one to finish."
+
+    if deps.analysis_gateway:
+        await deps.analysis_gateway.register_challenge(
+            challenge_name, deps.challenge_dirs[challenge_name]
+        )
+        # Recheck after await; if another coroutine raced us, release the gateway registration cleanly.
+        if (
+            (callable(is_locked) and is_locked(challenge_name))
+            or _existing_result_notice(deps, challenge_name)
+            or challenge_name in deps.swarms
+            or len(deps.swarms) >= deps.max_concurrent_challenges
+        ):
+            await deps.analysis_gateway.release_challenge(challenge_name)
+            if callable(is_locked) and is_locked(challenge_name):
+                return f"Challenge '{challenge_name}' is locked; wait for the platform to unlock it."
+            if notice := _existing_result_notice(deps, challenge_name):
+                return notice
+            if challenge_name in deps.swarms:
+                return f"Swarm still running for {challenge_name}"
+            return f"At capacity ({len(deps.swarms)}/{deps.max_concurrent_challenges} challenges running). Wait for one to finish."
 
     swarm = ChallengeSwarm(
         challenge_dir=deps.challenge_dirs[challenge_name],
@@ -322,14 +343,25 @@ async def do_spawn_swarm(deps: CoordinatorDeps, challenge_name: str) -> str:
                 if exact_confirmed:
                     source = "platform_confirmed"
                 elif result.status == VERIFIED:
+                    from backend.candidate_registry import normalize_flag
+
+                    registry = getattr(swarm, "candidate_registry", None)
+                    record = getattr(registry, "records", {}).get(normalize_flag(result.flag)) if registry else None
+                    level = getattr(record, "verification_level", "unverified") if record else "unverified"
                     quorum = int(getattr(deps.settings, "flag_verification_quorum", 2) or 2)
-                    if len(result.verified_by) >= quorum:
+                    non_local_verifiers = [s for s in result.verified_by if not str(s).startswith("local:")]
+                    if level == "platform_confirmed":
+                        source = "platform_confirmed"
+                    elif level == "independently_verified" or len(non_local_verifiers) >= quorum:
                         source = "independent_quorum"
+                    elif level == "locally_verified":
+                        source = "locally_verified"
                 deps.results[challenge_name] = {
                     "flag": result.flag,
                     "submit": {
                         "platform_confirmed": "platform confirmed",
                         "independent_quorum": "independently verified",
+                        "locally_verified": "locally verified",
                         "candidate_found": "candidate (unverified)",
                     }[source],
                 }

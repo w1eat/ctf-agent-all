@@ -20,6 +20,7 @@ class Finding:
     confidence: float = 0.0
     evidence: tuple[str, ...] = ()
     event_id: int = 0
+    target: str = ""
 
 
 MAX_FINDINGS = 200
@@ -35,6 +36,7 @@ class ChallengeMessageBus:
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_ids: itertools.count = field(default_factory=lambda: itertools.count(1), repr=False)
     on_event: Callable[[Finding], None] | None = field(default=None, repr=False)
+    strategy_agent_id: str = ""
 
     async def post(
         self,
@@ -45,6 +47,7 @@ class ChallengeMessageBus:
         role: str = "",
         confidence: float = 0.0,
         evidence: tuple[str, ...] = (),
+        target: str = "",
     ) -> None:
         """Post a finding from a solver."""
         async with self._lock:
@@ -56,6 +59,7 @@ class ChallengeMessageBus:
                     confidence=max(0.0, min(1.0, float(confidence))),
                     evidence=tuple(str(item)[:1000] for item in evidence[:20]),
                     event_id=next(self._event_ids),
+                    target=target,
                 )
             self.findings.append(finding)
             if len(self.findings) > MAX_FINDINGS:
@@ -72,7 +76,7 @@ class ChallengeMessageBus:
         """Get unread findings from other models. Advances the cursor."""
         async with self._lock:
             cursor = self.cursors.get(model, 0)
-            unread = [f for f in self.findings[cursor:] if f.model != model]
+            unread = [f for f in self.findings[cursor:] if f.model != model and (not f.target or f.target == model)]
             self.cursors[model] = len(self.findings)
             return unread
 
@@ -89,6 +93,7 @@ class ChallengeMessageBus:
         role: str = "",
         confidence: float = 0.0,
         evidence: tuple[str, ...] = (),
+        target: str = "",
     ) -> None:
         """Publish a structured event while retaining the legacy API."""
         await self.post(
@@ -98,6 +103,7 @@ class ChallengeMessageBus:
             role=role,
             confidence=confidence,
             evidence=evidence,
+            target=target,
         )
 
     def format_unread(self, findings: list[Finding]) -> str:

@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
 import tarfile
 import uuid
 import zipfile
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import httpx2
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
@@ -246,6 +248,8 @@ class SolverMcpGateway:
             connection.error = f"{name} MCP startup timed out after {self.connect_timeout:g}s"
             if connection.state == "starting":
                 connection.state = "unavailable"
+            if connection.owner_task and not connection.owner_task.done():
+                connection.owner_task.cancel()
             logger.warning("Solver MCP unavailable (%s): %s", name, connection.error)
             return False
 
@@ -259,10 +263,21 @@ class SolverMcpGateway:
         try:
             async with AsyncExitStack() as stack:
                 if connection.spec.get("url"):
+                    raw_headers = connection.spec.get("headers")
+                    http_client = None
+                    if isinstance(raw_headers, dict) and raw_headers:
+                        headers = {str(k): str(v) for k, v in raw_headers.items()}
+                        http_client = await stack.enter_async_context(
+                            httpx2.AsyncClient(headers=headers)
+                        )
                     streams = await asyncio.wait_for(
-                        stack.enter_async_context(streamable_http_client(
-                            str(connection.spec["url"]), headers=connection.spec.get("headers")
-                        )), timeout=self.connect_timeout
+                        stack.enter_async_context(
+                            streamable_http_client(
+                                str(connection.spec["url"]),
+                                http_client=http_client,
+                            )
+                        ),
+                        timeout=self.connect_timeout,
                     )
                     read, write = streams[:2]
                 else:
@@ -337,10 +352,18 @@ class SolverMcpGateway:
             if task and not task.done() and stop_event:
                 stop_event.set()
         if task and task is not asyncio.current_task():
-            result = await asyncio.gather(task, return_exceptions=True)
-            for error in result:
-                if isinstance(error, BaseException) and not isinstance(error, asyncio.CancelledError):
-                    logger.debug("MCP owner task failed while closing %s: %s", connection.name, error)
+            try:
+                result = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10.0)
+                for error in result:
+                    if isinstance(error, BaseException) and not isinstance(error, asyncio.CancelledError):
+                        logger.debug("MCP owner task failed while closing %s: %s", connection.name, error)
+            except TimeoutError:
+                logger.warning("Timed out waiting for MCP owner task %s to stop; cancelling", connection.name)
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+                except TimeoutError:
+                    logger.warning("MCP owner task %s did not exit after cancellation", connection.name)
         elif not task:
             connection.session = None
             connection.tools = {}
@@ -385,12 +408,26 @@ class SolverMcpGateway:
             await asyncio.gather(task, return_exceptions=True)
         await self._drop_jadx_lease(challenge)
         await self._close_frida_challenge(challenge)
-        android_owner = self._android_runtime._owner
-        if android_owner and (android_owner == challenge or android_owner.startswith(challenge + "\0")):
-            await self._android_runtime.stop(android_owner)
+        try:
+            await self._android_runtime.stop_if_owned(challenge)
+        except Exception as exc:
+            logger.debug("Android runtime release for %s failed: %s", challenge, exc)
         await self._close_full_rea_challenge(challenge)
         self._rea_evidence = {key: value for key, value in self._rea_evidence.items() if key[0] != challenge}
         self._rea_captures = {key: value for key, value in self._rea_captures.items() if value[0] != challenge}
+        ida_connection = self.connections.get("ida")
+        if analysis and ida_connection and ida_connection.state == "ready" and "idb_close" in ida_connection.tools:
+            async with ida_connection.call_lock:
+                for item in analysis.files.values():
+                    if item.ida_session and item.ida_generation == ida_connection.generation:
+                        try:
+                            await asyncio.wait_for(
+                                self._call_raw("ida", "idb_close", {"database": item.ida_session}),
+                                timeout=min(10.0, self.tool_timeout),
+                            )
+                        except Exception:
+                            pass
+                        item.ida_session = ""
         connection = self.connections.get("rea")
         if connection:
             async with connection.call_lock:
@@ -431,7 +468,7 @@ class SolverMcpGateway:
                 analysis.state = "starting"
                 await asyncio.to_thread(self._persist_analysis, analysis)
                 if analysis.work_dir.exists():
-                    shutil.rmtree(analysis.work_dir)
+                    await asyncio.to_thread(shutil.rmtree, analysis.work_dir, ignore_errors=True)
                 analysis.work_dir.mkdir(parents=True, exist_ok=True)
                 candidates = await asyncio.to_thread(self._collect_analysis_files, analysis)
                 analysis.files = {item.file_id: item for item in candidates}
@@ -767,7 +804,6 @@ class SolverMcpGateway:
         # use the lock for each activation/call so sessions can never cross.
         await self._acquire_jadx_lease(analysis.challenge)
         try:
-            await self._acquire_jadx_lease(analysis.challenge)
             async with self._jadx_lock:
                 item.jadx_state = "starting"
                 await asyncio.to_thread(self._persist_analysis, analysis)
@@ -870,8 +906,6 @@ class SolverMcpGateway:
 
     @staticmethod
     def _find_manifest_package(value: Any) -> str:
-        import re
-
         if isinstance(value, dict):
             direct = value.get("package")
             if isinstance(direct, str) and direct:
@@ -901,7 +935,14 @@ class SolverMcpGateway:
                 raw = archive.read("AndroidManifest.xml")
         except (OSError, zipfile.BadZipFile):
             return ""
-        import re
+        # Binary AXML starts with RES_XML_TYPE (0x0003); parse binary chunks before regex fallback.
+        if len(raw) >= 8 and struct.unpack_from("<H", raw, 0)[0] == 0x0003:
+            try:
+                parsed = SolverMcpGateway._package_from_binary_manifest(raw)
+                if parsed:
+                    return parsed
+            except (IndexError, struct.error, UnicodeDecodeError, ValueError):
+                return ""
         text = raw.decode("utf-8", errors="ignore")
         match = re.search(r"\bpackage\s*=\s*['\"]([^'\"]+)['\"]", text)
         if match:
@@ -913,8 +954,6 @@ class SolverMcpGateway:
 
     @staticmethod
     def _package_from_binary_manifest(data: bytes) -> str:
-        import struct
-
         strings: list[str] = []
 
         def read_length8(buffer: bytes, offset: int) -> tuple[int, int]:
@@ -945,6 +984,8 @@ class SolverMcpGateway:
             if chunk_type == 0x0001:
                 string_count, style_count, flags, strings_start, _ = struct.unpack_from("<IIIII", data, offset + 8)
                 offsets_start = offset + header_size
+                if string_count > 200_000 or offsets_start + 4 * string_count > offset + chunk_size:
+                    break
                 utf8 = bool(flags & 0x100)
                 for index in range(string_count):
                     string_offset = struct.unpack_from("<I", data, offsets_start + 4 * index)[0]
@@ -1098,7 +1139,7 @@ class SolverMcpGateway:
                         "file_ids": [item.file_id for item in eligible] if server_name != "kali" else [],
                     }
                 )
-        full_servers = {}
+        full_servers: dict[str, dict[str, Any]] = {}
         if workspace_dir:
             for name in self._full_rea_specs:
                 try:
@@ -1173,7 +1214,7 @@ class SolverMcpGateway:
             owner = f"{challenge}\0{workspace_dir}" if workspace_dir else challenge
             try:
                 if tool_name == "start_android_runtime":
-                    if not item.path.is_file() or self._sha256(item.path) != item.sha256:
+                    if not item.path.is_file() or await asyncio.to_thread(self._sha256, item.path) != item.sha256:
                         raise ValueError("Analysis file changed after registration")
                     result = await self._android_runtime.start(owner)
                 elif tool_name == "stop_android_runtime":
@@ -1198,7 +1239,7 @@ class SolverMcpGateway:
                 return await self._call_rea_frida(challenge, tool_name, arguments or {}, file_id)
             return await self._call_rea(challenge, tool_name, arguments or {}, file_id)
         connection = self.connections.get(server)
-        if server == "ida" and tool_name in {"idb_open", "idb_list"}:
+        if server == "ida" and tool_name in {"idb_open", "idb_list", "idb_close"}:
             return {"ok": False, "error": "IDA session management is reserved for the gateway."}
         args = dict(arguments or {})
         analysis = self._challenges.get(challenge)
@@ -1319,17 +1360,33 @@ class SolverMcpGateway:
                 await asyncio.wait_for(asyncio.shield(ready), self.connect_timeout)
             except TimeoutError:
                 connection.error = f"{server} startup timed out"
+                if connection.state == "starting":
+                    connection.state = "unavailable"
+                if connection.owner_task and not connection.owner_task.done():
+                    connection.owner_task.cancel()
         return connection
 
     @staticmethod
-    def _full_rea_path_map(value: Any, roots: list[tuple[str, str]], *, to_backend: bool) -> Any:
+    def _full_rea_path_map(
+        value: Any,
+        roots: list[tuple[str, str]],
+        *,
+        to_backend: bool,
+        local_roots: list[Path] | None = None,
+    ) -> Any:
         if isinstance(value, dict):
-            return {k: SolverMcpGateway._full_rea_path_map(v, roots, to_backend=to_backend) for k, v in value.items()}
+            return {
+                k: SolverMcpGateway._full_rea_path_map(v, roots, to_backend=to_backend, local_roots=local_roots)
+                for k, v in value.items()
+            }
         if isinstance(value, list):
-            return [SolverMcpGateway._full_rea_path_map(v, roots, to_backend=to_backend) for v in value]
+            return [
+                SolverMcpGateway._full_rea_path_map(v, roots, to_backend=to_backend, local_roots=local_roots)
+                for v in value
+            ]
         if not isinstance(value, str):
             return value
-        for virtual, backend in roots:
+        for index, (virtual, backend) in enumerate(roots):
             source, target = (virtual, backend) if to_backend else (backend, virtual)
             normalized = value.replace("\\", "/")
             source_norm = source.replace("\\", "/").rstrip("/")
@@ -1337,7 +1394,16 @@ class SolverMcpGateway:
                 suffix = normalized[len(source_norm):].lstrip("/")
                 if any(part == ".." for part in suffix.split("/")):
                     raise ValueError("A mapped path cannot escape its solver workspace")
-                return target.rstrip("/\\") + (("/" + suffix) if suffix else "")
+                if to_backend and local_roots and index < len(local_roots):
+                    root_resolved = local_roots[index].resolve()
+                    candidate = (root_resolved / Path(*suffix.split("/"))) if suffix else root_resolved
+                    if not candidate.resolve().is_relative_to(root_resolved):
+                        raise ValueError("A mapped symlink cannot escape its solver workspace")
+                if "\\" in target and "/" not in target:
+                    mapped = str(Path(target) / Path(*suffix.split("/"))) if suffix else target
+                else:
+                    mapped = target.rstrip("/\\") + (("/" + suffix) if suffix else "")
+                return mapped
         return value
 
     async def _call_full_rea(self, challenge: str, workspace_dir: str, server: str, tool_name: str,
@@ -1352,8 +1418,10 @@ class SolverMcpGateway:
             if tool_name not in connection.tools:
                 return {"ok": False, "error": "Unknown REA tool"}
             analysis = self._challenges[challenge]
-            workspace = str(Path(workspace_dir).resolve())
-            distfiles = str((analysis.challenge_dir / "distfiles").resolve())
+            workspace_local = Path(workspace_dir).resolve()
+            distfiles_local = (analysis.challenge_dir / "distfiles").resolve()
+            workspace = str(workspace_local)
+            distfiles = str(distfiles_local)
             if server == "rea_linux" and os.name == "nt":
                 def wsl_path(path: str) -> str:
                     match = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
@@ -1362,7 +1430,9 @@ class SolverMcpGateway:
                     return "/mnt/" + match.group(1).lower() + "/" + match.group(2).replace("\\", "/")
                 workspace, distfiles = wsl_path(workspace), wsl_path(distfiles)
             roots = [("/challenge/workspace", workspace), ("/challenge/distfiles", distfiles)]
-            translated = self._full_rea_path_map(arguments, roots, to_backend=True)
+            translated = self._full_rea_path_map(
+                arguments, roots, to_backend=True, local_roots=[workspace_local, distfiles_local]
+            )
             async with connection.call_lock:
                 if connection.state != "ready" or connection.session is None:
                     return {"ok": False, "error": "REA session is unavailable"}
@@ -1380,10 +1450,12 @@ class SolverMcpGateway:
                     data = {"result": data, "content": media}
                 serialized = json.dumps(data, ensure_ascii=False, default=str)
                 if len(serialized) > MAX_TOOL_RESULT_CHARS:
-                    workspace_root = Path(workspace_dir).resolve()
+                    workspace_root = workspace_local
                     output_dir = workspace_root / ".rea-results"
+                    if output_dir.is_symlink() or not output_dir.resolve().is_relative_to(workspace_root):
+                        raise ValueError("REA output directory escaped the solver workspace")
                     output_dir.mkdir(parents=True, exist_ok=True)
-                    if not output_dir.resolve().is_relative_to(workspace_root):
+                    if output_dir.is_symlink() or not output_dir.resolve().is_relative_to(workspace_root):
                         raise ValueError("REA output directory escaped the solver workspace")
                     output_path = output_dir / f"{uuid.uuid4().hex}.json"
                     output_path.write_text(serialized, encoding="utf-8")
@@ -1401,9 +1473,19 @@ class SolverMcpGateway:
 
     async def _adb(self, device: str, *args: str) -> str:
         spec = self.connections["rea"].spec
-        adb = spec.get("env", {}).get("REA_ADB_PATH", "adb")
+        adb = (
+            spec.get("env", {}).get("REA_ADB_PATH")
+            or self._android_runtime.config.get("adb")
+            or "adb"
+        )
         process = await asyncio.create_subprocess_exec(
-            adb, "-s", device, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            str(adb),
+            "-s",
+            device,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
@@ -1471,9 +1553,11 @@ class SolverMcpGateway:
         analysis = self._challenges.get(challenge)
         item = analysis.files.get(file_id) if analysis else None
         connection = self.connections.get("rea")
-        if not item or item.kind != "apk" or not connection or connection.state != "ready":
+        if not analysis or not item or item.kind != "apk" or not connection or connection.state != "ready":
             return {"ok": False, "error": "Unknown APK or unavailable REA connection"}
         async with connection.call_lock:
+            capture_dir: Path | None = None
+            captured_kept = False
             try:
                 if self._challenges.get(challenge) is not analysis or analysis.files.get(file_id) is not item:
                     raise ValueError("Challenge analysis changed")
@@ -1489,13 +1573,12 @@ class SolverMcpGateway:
                     return {"ok": True, "result": {"offset": offset, "data_base64": base64.b64encode(chunk).decode(), "next_offset": offset + len(chunk), "total_bytes": total}}
                 if tool_name not in connection.tools:
                     raise ValueError("REA ADB tool unavailable")
-                if not item.path.is_file() or self._sha256(item.path) != item.sha256:
+                if not item.path.is_file() or await asyncio.to_thread(self._sha256, item.path) != item.sha256:
                     raise ValueError("Analysis file changed")
                 serial = arguments.get("serial")
                 if not isinstance(serial, str) or not re.fullmatch(r"emulator-\d+", serial):
                     raise ValueError("Select an Android emulator serial")
                 args: dict[str, Any] = {"serial": serial}
-                capture_dir = None
                 if tool_name == "install_adb_package":
                     args.update({"apk_path": str(item.path), "replace": False})
                 else:
@@ -1517,7 +1600,13 @@ class SolverMcpGateway:
                         pids = (await self._adb(serial, "shell", "pidof", package)).split()
                         if len(pids) != 1 or not pids[0].isdigit():
                             raise ValueError("Expected exactly one running package process")
-                        args.update({"pid": int(pids[0]), "buffer": arguments.get("buffer", "main"), "count": arguments.get("count", 100)})
+                        buffer_name = str(arguments.get("buffer", "main"))
+                        if buffer_name not in {"main", "system", "events", "crash", "radio", "all", "default"}:
+                            raise ValueError("Invalid logcat buffer")
+                        raw_count = arguments.get("count", 100)
+                        if isinstance(raw_count, bool) or not isinstance(raw_count, int) or not (1 <= raw_count <= 2000):
+                            raise ValueError("Logcat count must be an integer between 1 and 2000")
+                        args.update({"pid": int(pids[0]), "buffer": buffer_name, "count": raw_count})
                     else:
                         capture_dir = analysis.work_dir / "captures" / uuid.uuid4().hex
                         capture_dir.mkdir(parents=True, exist_ok=False)
@@ -1534,16 +1623,21 @@ class SolverMcpGateway:
                         raise ValueError("REA returned an invalid screenshot path")
                     capture_id = uuid.uuid4().hex
                     self._rea_captures[capture_id] = (challenge, file_id, captured)
-                    return {"ok": True, "result": {"capture_id": capture_id, "bytes": captured.stat().st_size, "sha256": self._sha256(captured), "width": normalized.get("width"), "height": normalized.get("height"), "note": "Use read_capture_chunk to copy the PNG to the solver workspace."}}
+                    captured_kept = True
+                    capture_sha = await asyncio.to_thread(self._sha256, captured)
+                    return {"ok": True, "result": {"capture_id": capture_id, "bytes": captured.stat().st_size, "sha256": capture_sha, "width": normalized.get("width"), "height": normalized.get("height"), "note": "Use read_capture_chunk to copy the PNG to the solver workspace."}}
                 return {"ok": True, "result": self._bounded_data(data), "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS]}
             except Exception as exc:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                if capture_dir and not captured_kept:
+                    await asyncio.to_thread(shutil.rmtree, capture_dir, ignore_errors=True)
 
     async def _call_rea_frida(self, challenge: str, tool_name: str, arguments: dict[str, Any],
                               file_id: str) -> dict[str, Any]:
         analysis = self._challenges.get(challenge)
         item = analysis.files.get(file_id) if analysis else None
-        if not item or item.kind != "apk":
+        if not analysis or not item or item.kind != "apk":
             return {"ok": False, "error": "Unknown or incompatible analysis file_id"}
         connection = self.connections.get("rea")
         if connection and connection.state != "ready" and (connection.spec.get("command") or connection.spec.get("url")):
@@ -1556,7 +1650,7 @@ class SolverMcpGateway:
                 if self._challenges.get(challenge) is not analysis or analysis.files.get(file_id) is not item:
                     raise ValueError("Challenge analysis changed")
                 if tool_name == "start_frida_session" and (
-                    not item.path.is_file() or self._sha256(item.path) != item.sha256
+                    not item.path.is_file() or await asyncio.to_thread(self._sha256, item.path) != item.sha256
                 ):
                     raise ValueError("Analysis file changed after its session was created")
                 if tool_name == "list_frida_devices":
@@ -1619,11 +1713,23 @@ class SolverMcpGateway:
                 if tool_name == "list_frida_devices" and isinstance(data, dict):
                     data = dict(data)
                     if isinstance(data.get("devices"), list):
-                        data["devices"] = [d for d in data["devices"] if re.fullmatch(r"emulator-\d+", str(d.get("device_id", "")))]
+                        data["devices"] = [
+                            d for d in data["devices"]
+                            if isinstance(d, dict) and re.fullmatch(r"emulator-\d+", str(d.get("device_id", "")))
+                        ]
+                    nested = data.get("result")
+                    if isinstance(nested, dict) and isinstance(nested.get("devices"), list):
+                        nested_copy = dict(nested)
+                        nested_copy["devices"] = [
+                            d for d in nested_copy["devices"]
+                            if isinstance(d, dict) and re.fullmatch(r"emulator-\d+", str(d.get("device_id", "")))
+                        ]
+                        data["result"] = nested_copy
                 return {"ok": True, "result": self._bounded_data(data), "text": self._result_text(result)[:MAX_TOOL_RESULT_CHARS] if tool_name != "list_frida_devices" else json.dumps(data)}
             except asyncio.CancelledError:
                 await self._disconnect(connection)
                 self._frida_sessions.clear()
+                self._rea_active = None
                 raise
             except Exception as exc:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1636,7 +1742,7 @@ class SolverMcpGateway:
             return {"ok": False, "error": "REA tool is not exposed by the gateway"}
         analysis = self._challenges.get(challenge)
         item = analysis.files.get(file_id) if analysis else None
-        if not item or item.kind != kind:
+        if not analysis or not item or item.kind != kind:
             return {"ok": False, "error": "Unknown or incompatible analysis file_id"}
         connection = self.connections.get("rea")
         if connection and connection.state != "ready" and (connection.spec.get("command") or connection.spec.get("url")):
@@ -1652,7 +1758,7 @@ class SolverMcpGateway:
             try:
                 if self._challenges.get(challenge) is not analysis or analysis.files.get(file_id) is not item:
                     return {"ok": False, "error": "Challenge analysis changed while waiting for REA"}
-                if not item.path.is_file() or self._sha256(item.path) != item.sha256:
+                if not item.path.is_file() or await asyncio.to_thread(self._sha256, item.path) != item.sha256:
                     return {"ok": False, "error": "Analysis file changed after its session was created"}
                 if kind == "apk":
                     args["path"] = str(item.path)

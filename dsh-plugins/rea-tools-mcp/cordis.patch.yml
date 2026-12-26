@@ -1,0 +1,122 @@
+# REA analysis toolchain as Harness MCP tools.
+#
+# Active rows mirror the working Codex config in C:\Users\15528\.codex\config.toml
+# ([mcp_servers.ida], [mcp_servers.jadx], [mcp_servers.kali_mcp]): same commands,
+# same arguments, same env, same tool timeouts.
+#
+# jadx is the one deliberate upgrade: Codex (and ctf-agent's solver gateway)
+# point at jadx_mcp_server.py, which is only a bridge to a JADX-GUI process
+# with the AI MCP plugin on port 8650 — ctf-agent hides that by launching and
+# killing the GUI itself per APK (backend/solver_mcp.py _activate_jadx), while
+# nothing in the Harness would start it. So this row runs the headless jar REA
+# already ships (jadx-headless-mcp 0.7.1, 26 tools, 12 KB of schema): it parses
+# APKs itself, no GUI, `mcp__jadx__load_apk` picks the file. The bridge stays
+# below as a disabled row for GUI-attached work such as the selected class.
+#
+# The two REA rows stay disabled by default and are kept for one-line opt-in.
+# Measured with dsh-plugins/probe-mcp.py against the live servers:
+#   rea / rea-linux  207 tools, 816 KB of model-visible schema+description
+#                    (~227k tokens per request, one server alone)
+#   ida               66 tools,  66 KB (~18k tokens)
+#   jadx              32 tools,   8 KB (~2k tokens)
+#   kali              12 tools,  10 KB (~3k tokens)
+# Registering REA would spend a quarter of a 1M-token context on tool
+# definitions every turn, so REA stays on its documented agent interface: the
+# `rea` CLI (6.7.0, already on PATH) driven by the installed
+# `reverse-engineer-anything` skill. Flip disabled to false only when a session
+# really needs REA's MCP transport.
+- insert:
+    - id: analysis-ida-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ida
+        transport: stdio
+        command: 'E:\华为杯\AGENT\Rea\tools\ida-venv\Scripts\idalib-mcp.exe'
+        args:
+          - --stdio
+          - --max-workers
+          - '2'
+        env:
+          IDADIR: 'E:\CTF\ctf\reverse\IDA Professional 9.3'
+        toolCallTimeoutMs: 450000
+        failOnStartupError: true
+    - id: analysis-jadx-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: jadx
+        transport: stdio
+        command: 'E:\code\java\jdk-21.0.7\bin\java.exe'
+        args:
+          - -jar
+          - 'E:\华为杯\AGENT\Rea\tools\jadx\jadx-headless-mcp-0.7.1-all.jar'
+          - --transport
+          - stdio
+        toolCallTimeoutMs: 300000
+        failOnStartupError: true
+    - id: jadx-gui-bridge-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: jadx-gui
+        transport: stdio
+        command: 'E:\code\python311\Scripts\uv.exe'
+        args:
+          - --directory
+          - 'E:\CTF\AI_MCP_CTF\jadx\jadx-mcp-server'
+          - run
+          - jadx_mcp_server.py
+          - --jadx-port
+          - '8650'
+        toolCallTimeoutMs: 300000
+        failOnStartupError: true
+    - id: analysis-kali-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: kali
+        transport: stdio
+        command: 'E:\code\python311\python.exe'
+        args:
+          - 'E:\CTF\AI_MCP_CTF\MCP-Kali-Server\client.py'
+          - --server
+          - 'http://192.168.218.128:5000'
+        toolCallTimeoutMs: 300000
+        failOnStartupError: false
+    - id: rea-win-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: rea
+        transport: stdio
+        command: 'E:\code\nodejs\node.exe'
+        args:
+          - 'C:\Users\15528\AppData\Roaming\npm\node_modules\rea-agents\scripts\rea.mjs'
+          - mcp
+        env:
+          GHIDRA_INSTALL_DIR: 'E:\华为杯\AGENT\Rea\tools\ghidra_12.1.4_PUBLIC'
+          REA_ADB_PATH: 'E:\华为杯\AGENT\Rea\tools\platform-tools\adb.exe'
+          REA_APKTOOL_COMMAND: 'E:\华为杯\AGENT\Rea\tools\apktool\apktool.cmd'
+          REA_TSHARK_COMMAND: 'E:\华为杯\AGENT\Rea\tools\wireshark\tshark.exe'
+          REA_CAPINFOS_COMMAND: 'E:\华为杯\AGENT\Rea\tools\wireshark\capinfos.exe'
+          REA_WABT_BIN_DIRECTORY: 'E:\华为杯\AGENT\Rea\tools\wabt-1.0.42\bin'
+          JAVA_HOME: 'E:\code\java\jdk-21.0.7'
+          REA_ANALYSIS_PROVIDER: ida
+          REA_IDA_MCP_CONFIG: 'E:\华为杯\AGENT\Rea\ida-mcp.json'
+          REA_JADX_MCP_JAR: 'E:\华为杯\AGENT\Rea\tools\jadx\jadx-headless-mcp-0.7.1-all.jar'
+        toolCallTimeoutMs: 450000
+        failOnStartupError: true
+    - id: rea-linux-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: rea-linux
+        transport: stdio
+        command: 'C:\Windows\System32\wsl.exe'
+        args:
+          - -d
+          - REA-Linux
+          - -u
+          - root
+          - --exec
+          - /opt/rea-linux-mcp
+        toolCallTimeoutMs: 450000
+        failOnStartupError: true

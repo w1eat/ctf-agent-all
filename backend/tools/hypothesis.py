@@ -22,6 +22,18 @@ async def do_report_experiment(
     except ValueError as exc:
         return json.dumps({"status": "invalid", "error": str(exc)}, ensure_ascii=False)
 
+    strategy = getattr(message_bus, "strategy_agent_id", "") if message_bus is not None else ""
+    if result["status"] == "recorded" and strategy and source != strategy:
+        summary = (
+            f"Unverified experiment from {source}: {result['claim']} | "
+            f"Outcome: {result['outcome']} | Scope: {result['scope']} | Observation: {result['observation']}"
+        )
+        try:
+            await message_bus.post_event(source, "experiment_report", summary, role=role, target=strategy)
+        except Exception:
+            logger.exception("Could not share experiment with strategy agent")
+            result["sharing_error"] = True
+
     if result["review_requested"]:
         summary = (
             "Unverified experiment report requires counterexample review. "

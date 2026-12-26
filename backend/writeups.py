@@ -43,8 +43,10 @@ MAX_EXP_FILES = 12
 MAX_EXP_FILE_BYTES = 256 * 1024
 MAX_EXP_TOTAL_BYTES = 1024 * 1024
 MAX_CONTEXT_TEXT = 6000
-CONFIRMATION_SOURCES = {"platform_confirmed", "independent_quorum", "candidate_found"}
-SOURCE_PRIORITY = {"candidate_found": 0, "independent_quorum": 1, "platform_confirmed": 2}
+CONFIRMATION_SOURCES = {"platform_confirmed", "independent_quorum", "locally_verified", "candidate_found"}
+SOURCE_PRIORITY = {
+    "candidate_found": 0, "locally_verified": 1, "independent_quorum": 2, "platform_confirmed": 3,
+}
 EXECUTABLE_SUFFIXES = {".py", ".sh", ".js", ".rb", ".pl", ".php"}
 
 
@@ -462,6 +464,13 @@ class WriteupManager:
             if _value(solver_result, "status") != "verified" or len(verified_by) < quorum:
                 logger.warning("Writeup skipped: independent verifier quorum was not reached")
                 return None
+        if confirmation_source == "locally_verified":
+            verified_by = set(_value(solver_result, "verified_by", ()) or ())
+            if _value(solver_result, "status") != "verified" or not any(
+                str(source).startswith("local:") for source in verified_by
+            ):
+                logger.warning("Writeup skipped: no runtime-owned local verifier proof was recorded")
+                return None
 
         challenge = Path(challenge_dir).resolve()
         manifest_path = challenge / "solution" / "manifest.json"
@@ -606,7 +615,7 @@ class WriteupManager:
         if record["confirmation_source"] == "candidate_found":
             # Writing a candidate must not wait for a fresh sandbox or treat
             # replay as a prerequisite for publishing the writeup.
-            replay = {
+            replay: dict[str, Any] = {
                 "status": "manual",
                 "reason": "候选 Flag 尚未进行平台验证或自动复现；此题解依据求解器记录生成。",
                 "command": "", "exit_code": None, "stdout": "", "stderr": "",
@@ -615,20 +624,25 @@ class WriteupManager:
                 replay["reason"] += f" EXP 待检查：{exp_issue}"
         else:
             replay = await self._replay(challenge, record["flag"], exp_files, exp_issue, record.get("exp_run_command", ""))
-        commands = load_command_evidence(challenge, record.get("evidence_logs", ()), run_id=record.get("run_id", ""))
-        supplied_artifacts = [*record.get("saved_artifacts", ()), *replay.get("artifacts", ())]
+        commands = load_command_evidence(challenge, record.get("evidence_logs") or (), run_id=record.get("run_id", ""))
+        saved_arts = [item for item in (record.get("saved_artifacts") or ()) if isinstance(item, dict)]
+        replay_arts = [item for item in (replay.get("artifacts") or ()) if isinstance(item, dict)]
+        supplied_artifacts: list[dict[str, Any]] = [*saved_arts, *replay_arts]
         # Submission evidence is bound to this exact flag and competition run.
         submission_path = challenge / "solution" / "submissions" / f"{_digest(record['flag'])[:20]}.json"
         try:
             safe_path(challenge, submission_path.relative_to(challenge).as_posix())
             submission = json.loads(submission_path.read_text(encoding="utf-8"))
             if submission.get("flag_sha256") == _digest(record["flag"]) and submission.get("run_id") == record.get("run_id", ""):
-                supplied_artifacts += submission.get("artifacts", [])
+                supplied_artifacts += [item for item in (submission.get("artifacts") or ()) if isinstance(item, dict)]
         except (OSError, ValueError, TypeError):
             pass
         artifacts = validated_artifacts(challenge, supplied_artifacts)
         inputs = _input_files(challenge)
-        issues = [*record.get("artifact_issues", ()), *replay.get("artifact_issues", ())]
+        issues = [
+            *(record.get("artifact_issues") or ()),
+            *(replay.get("artifact_issues") or ()),
+        ]
         if len({item.get("path") for item in supplied_artifacts}) > len(artifacts):
             issues.append("部分证据产物缺失、被修改或格式无效，未嵌入题解。")
         record = {**record, "saved_artifacts": artifacts, "inputs": inputs, "artifact_issues": issues}
@@ -749,8 +763,12 @@ class WriteupManager:
                 issues.append(f"EXP 已有人工作出修改，保留原文件：{target.name}")
                 continue
             _atomic_bytes(target, safe_content.encode("utf-8"))
-            copied.append(target)
-            hashes[target.relative_to(challenge).as_posix()] = _digest(target.read_bytes())
+            if target not in copied:
+                copied.append(target)
+            rel_posix = target.relative_to(challenge).as_posix()
+            written_digest = _digest(target.read_bytes())
+            hashes[rel_posix] = written_digest
+            known[rel_posix] = written_digest
         latest = _read_manifest(challenge / "solution" / "manifest.json")
         for item in latest["records"]:
             if item.get("key") == record["key"]:
@@ -787,6 +805,7 @@ class WriteupManager:
             image=getattr(self.settings, "sandbox_image", "ctf-sandbox"),
             challenge_dir=str(challenge),
             memory_limit=getattr(self.settings, "container_memory_limit", "16g"),
+            run_id=str(getattr(self.settings, "challenge_run_id", "") or ""),
         )
         timeout = max(1, int(getattr(self.settings, "writeup_replay_timeout_seconds", 120) or 120))
         try:
@@ -830,6 +849,7 @@ class WriteupManager:
             replay["evidence_path"] = relative_log
             return replay
         except Exception as exc:
+            logger.warning("EXP replay failed for %s: %s", challenge.name, exc, exc_info=True)
             return {"status": "needs_review", "reason": f"EXP 复现异常：{_redact(exc, 300)}", "command": command, "exit_code": None, "stdout": "", "stderr": ""}
         finally:
             try:
@@ -851,6 +871,7 @@ class WriteupManager:
         category = _redact(record["challenge"].get("category") or "未分类", 100)
         source = {
             "platform_confirmed": "平台确认", "independent_quorum": "独立复核，未必提交",
+            "locally_verified": "本地端到端验证，未平台确认",
             "candidate_found": "候选 Flag（未经确认）",
         }[record["confirmation_source"]]
         replay_label = (
@@ -896,6 +917,8 @@ class WriteupManager:
         ]
         if record["confirmation_source"] == "candidate_found":
             lines += _callout("待确认", "Flag 尚未经过平台或独立验证，以下题解可能需要修订。")
+        elif record["confirmation_source"] == "locally_verified":
+            lines += _callout("本地验证", "Flag 已通过运行时记录的本地端到端验证，但尚未获得平台确认。")
         lines += [
             "**阅读导航**", "",
             "[题目与环境](#01-题目与环境) · [解题思路](#02-解题思路) · [复现步骤](#03-详细复现步骤) · "
@@ -971,7 +994,9 @@ class WriteupManager:
             replay_lines += [f"[查看完整复现记录]({_link(replay['evidence_path'])})", ""]
         if replay_lines:
             lines += ["[查看复现命令与输出](#复现记录)", ""]
-        lines += ["### Flag", "", *_code_block(record["flag"]), "### 限制与备注", "",
+        raw_flag = str(record["flag"] or "").replace("\x00", "")
+        flag_fence = "~~~~" if "```" in raw_flag else "```"
+        lines += ["### Flag", "", flag_fence, raw_flag, flag_fence, "", "### 限制与备注", "",
                   _redact(sections.get("limitations") or "暂无。", 4000), ""]
         lines.extend(f"- {_redact(issue, 500)}" for issue in record.get("artifact_issues", []))
         lines += ["", "## 06 证据附录", ""]
@@ -999,10 +1024,15 @@ class WriteupManager:
         lines += ["---", "", f"[返回顶部]({_heading_ref(f'{name} 题解')})", ""]
         return "\n".join(lines)
 
-    async def wait_for_pending(self, timeout: float = 180) -> None:
+    async def wait_for_pending(self, timeout: float = 180, *, cancel_on_timeout: bool = False) -> None:
         tasks = [task for task in self._tasks.values() if not task.done()]
-        if tasks:
-            await asyncio.wait(tasks, timeout=max(0, timeout))
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=max(0, timeout))
+        if cancel_on_timeout and pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def resume_pending(self, challenges_root: str | Path) -> None:
         root = Path(challenges_root)

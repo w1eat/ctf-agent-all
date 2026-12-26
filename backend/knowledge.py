@@ -202,10 +202,10 @@ class KnowledgeStore:
                 """,
                 (
                     digest,
-                    record.challenge_name[:200],
-                    record.category[:100],
-                    record.mode[:50],
-                    ",".join(record.tags)[:500],
+                    _clean_text(record.challenge_name)[:200],
+                    _clean_text(record.category)[:100],
+                    _clean_text(record.mode)[:50],
+                    ",".join(_clean_text(tag) for tag in record.tags)[:500],
                     record.method,
                     record.reasoning,
                     record.outcome[:50],
@@ -221,11 +221,16 @@ class KnowledgeStore:
         raw = " ".join(
             (query.name, query.category, query.mode, query.description, *query.tags, *query.files)
         )
-        terms = []
-        for term in re.findall(r"[a-zA-Z0-9_+#.-]{2,}|[\u4e00-\u9fff]{2,}", raw.lower()):
-            if term not in terms:
-                terms.append(term)
-        return terms[:24]
+        terms: list[str] = []
+        for token in re.findall(r"[a-zA-Z0-9_+#.-]{2,}|[\u4e00-\u9fff]{2,}", raw.lower()):
+            if token not in terms:
+                terms.append(token)
+            if not token.isascii() and len(token) > 2:
+                for idx in range(len(token) - 1):
+                    gram = token[idx:idx + 2]
+                    if gram not in terms:
+                        terms.append(gram)
+        return terms[:32]
 
     @staticmethod
     def _record_from_row(row: sqlite3.Row) -> KnowledgeRecord:
@@ -291,7 +296,7 @@ class KnowledgeStore:
                 score += 2
             elif row["outcome"] in {"rejected", "rejected_candidate"}:
                 score -= 3
-            if score:
+            if score > 0:
                 scored.append((score, row))
 
         scored.sort(key=lambda item: (item[0], item[1]["last_seen_at"]), reverse=True)

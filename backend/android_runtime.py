@@ -127,6 +127,15 @@ class AndroidRuntime:
         manager, package = config.get("avdmanager"), config.get("system_image")
         if not manager or not package or not Path(manager).is_file():
             raise ValueError("AVD does not exist; configure avdmanager and an installed system_image")
+        package_str = str(package).strip()
+        import re as _re
+        if not _re.fullmatch(r"[A-Za-z0-9._;:/-]+", package_str):
+            raise ValueError("Android system_image contains unsupported or unsafe characters")
+        manager_str = str(Path(manager).resolve())
+        avd_str = str(avd.resolve())
+        for label, value in (("avdmanager", manager_str), ("avd_path", avd_str)):
+            if any(ch in value for ch in ('&', '|', '>', '<', '^', '%', '!', '\r', '\n', '"')):
+                raise ValueError(f"Android {label} contains unsafe shell characters")
         home.mkdir(parents=True, exist_ok=True)
         lock = home / f".{name}.create-lock"
         try:
@@ -136,9 +145,35 @@ class AndroidRuntime:
         try:
             if ini.exists() or avd.exists():
                 raise RuntimeError(f"Incomplete AVD already exists under {home}; inspect it before retrying")
-            prefix = ["cmd.exe", "/d", "/c", str(manager)] if os.name == "nt" else [str(manager)]
-            await self._command(*prefix, "create", "avd", "--name", name, "--package", str(package),
-                                "--path", str(avd), timeout=120, env=env, input_data=b"no\n")
+            if os.name == "nt":
+                # Quote package explicitly because cmd.exe treats unquoted ';' as an argument delimiter.
+                cmdline = (
+                    f'"{manager_str}" create avd --name {name} '
+                    f'--package "{package_str}" --path "{avd_str}"'
+                )
+                proc = await asyncio.create_subprocess_shell(
+                    cmdline,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    stdin=asyncio.subprocess.PIPE,
+                    env=env,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    out, _ = await asyncio.wait_for(proc.communicate(b"no\n"), 120)
+                except BaseException:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    raise
+                text = out.decode("utf-8", errors="replace").strip()
+                if proc.returncode:
+                    raise RuntimeError(f"{Path(manager_str).name} failed ({proc.returncode}): {text[-1200:]}")
+            else:
+                await self._command(
+                    manager_str, "create", "avd", "--name", name, "--package", package_str,
+                    "--path", avd_str, timeout=120, env=env, input_data=b"no\n",
+                )
             if not ini.is_file() or not avd.is_dir():
                 raise RuntimeError("AVD manager did not create the expected configuration")
         finally:
@@ -232,7 +267,12 @@ class AndroidRuntime:
                     raise RuntimeError(f"Frida version mismatch: server {server_version}, REA client {client_version}")
                 await self._command(adb, "-s", self._serial, "shell", "sh", "-c",
                                     f"'{remote} >/dev/null 2>&1 &'", timeout=15)
-                pid = await self._command(adb, "-s", self._serial, "shell", "pidof", "frida-server")
+                pid = ""
+                for _ in range(10):
+                    pid = await self._command(adb, "-s", self._serial, "shell", "pidof", "frida-server", check=False)
+                    if pid.strip():
+                        break
+                    await asyncio.sleep(0.5)
                 if not pid.strip():
                     raise RuntimeError("Frida server did not start")
                 node, module = config["node"], config["frida_client_module"]
@@ -260,11 +300,22 @@ class AndroidRuntime:
             await self._stop_locked()
             return {"stopped": running}
 
+    async def stop_if_owned(self, challenge: str) -> dict[str, Any]:
+        """Atomically stop the emulator if currently owned by this challenge or one of its workspaces."""
+        async with self._lock:
+            if not self._owner or not (self._owner == challenge or self._owner.startswith(challenge + "\0")):
+                return {"stopped": False}
+            running = self._process is not None
+            await self._stop_locked()
+            return {"stopped": running}
+
     async def close(self) -> None:
         async with self._lock:
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
+        import signal
+
         process, job = self._process, self._job
         self._process = None
         self._job = None
@@ -272,12 +323,24 @@ class AndroidRuntime:
         if job:
             job.close()
         elif process and process.returncode is None:
-            process.terminate()
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+                except OSError:
+                    process.terminate()
+            else:
+                process.terminate()
         if process and process.returncode is None:
             try:
                 await asyncio.wait_for(process.wait(), timeout=10)
             except TimeoutError:
-                process.kill()
+                if os.name != "nt":
+                    try:
+                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    except OSError:
+                        process.kill()
+                else:
+                    process.kill()
                 await process.wait()
         if self._log:
             self._log.close()

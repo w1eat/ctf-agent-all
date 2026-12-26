@@ -1,13 +1,37 @@
-# Local credentials and license files
+# Local credentials, licenses, and personal MCP configs
 .env
 .env.*
 !.env.example
 creds.json
 credentials.json
 *.hexlic
+solver-mcp.local.json
 
-# Browser profile contains cookies, login sessions, and stored passwords.
-/.runtime/playwright-profile/
+# Proprietary external tools (install locally; never commit to git)
+MCP/IDA Professional 9.3/
+*.i64
+*.idb
 
-# This repository includes tools, dependencies, caches, logs, and runtime
-# knowledge snapshots. Review new files for credentials before publishing.
+# Python environments, bytecode, and caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# Runtime state, browser sessions, logs, and local challenge workspaces
+.runtime/
+logs/
+challenges/
+reports/
+work_*/
+output/
+solve_status_scan.json
+sandbox/adshield_verify/
+sandbox/ida_mcp_audit/
+sandbox/liveshop/
+sandbox/liveshop_work/
+sandbox/promptcat_pro/
+sandbox/supermall/

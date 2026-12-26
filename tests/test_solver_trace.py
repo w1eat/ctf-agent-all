@@ -1,12 +1,27 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from backend.agents.solver import TracingToolset
 from backend.tracing import SolverTracer
+
+
+def test_same_model_instances_have_separate_trace_files(tmp_path):
+    first = SolverTracer("demo", "model", log_dir=str(tmp_path))
+    second = SolverTracer("demo", "model", log_dir=str(tmp_path))
+    try:
+        assert first.path != second.path
+        first.event("first")
+        second.event("second")
+    finally:
+        first.close()
+        second.close()
+    assert json.loads(Path(first.path).read_text().splitlines()[0])["type"] == "first"
+    assert json.loads(Path(second.path).read_text().splitlines()[0])["type"] == "second"
 
 
 @pytest.mark.asyncio

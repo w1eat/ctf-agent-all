@@ -27,18 +27,18 @@
     "node": "<node-executable>"
   },
   "jadx_gui": {
-    "command": "E:\\code\\java\\jdk-21.0.7\\bin\\java.exe",
+    "command": "<jdk-directory>/bin/java",
     "args": [
       "-jar",
-      "E:\\CTF\\AI_MCP_CTF\\jadx\\jadx-gui-1.5.5-win\\lib\\jadx-gui-1.5.5-all.jar",
+      "<jadx-gui-directory>/lib/jadx-gui-1.5.5-all.jar",
       "{file}"
     ]
   },
   "servers": {
     "ida": {
-      "command": "E:\\code\\python311\\Scripts\\idalib-mcp.exe",
+      "command": "<idalib-mcp-executable>",
       "env": {
-        "IDADIR": "E:\\CTF\\ctf\\reverse\\IDA Professional 9.3"
+        "IDADIR": "<ida-pro-install-directory>"
       },
       "args": ["--stdio", "--max-workers", "4"]
     },
@@ -46,7 +46,7 @@
       "command": "uv",
       "args": [
         "--directory",
-        "E:\\CTF\\AI_MCP_CTF\\jadx\\jadx-mcp-server",
+        "<jadx-mcp-server-directory>",
         "run",
         "jadx_mcp_server.py",
         "--jadx-port",
@@ -54,8 +54,8 @@
       ]
     },
     "rea_linux": {
-      "command": "C:\\Windows\\System32\\wsl.exe",
-      "args": ["-d", "REA-Linux", "-u", "root", "--exec", "/opt/rea-linux-mcp"]
+      "command": "wsl.exe",
+      "args": ["-d", "<wsl-distro-name>", "--exec", "/opt/rea-linux-mcp"]
     },
     "rea": {
       "command": "node",
@@ -68,11 +68,11 @@
       }
     },
     "kali": {
-      "command": "E:\\code\\python311\\python.exe",
+      "command": "<python-executable>",
       "args": [
-        "E:\\CTF\\AI_MCP_CTF\\MCP-Kali-Server\\client.py",
+        "<mcp-kali-server-directory>/client.py",
         "--server",
-        "http://192.168.218.128:5000"
+        "http://127.0.0.1:5000"
       ]
     }
   }

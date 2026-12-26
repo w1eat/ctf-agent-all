@@ -22,7 +22,7 @@ from backend.platforms.factory import create_platform
 from backend.poller import CTFdPoller
 from backend.preparation import PREPARABLE_STATES, ChallengePreparationManager
 from backend.prompts import ChallengeMeta
-from backend.submission_setup import ensure_submission_setup
+from backend.submission_setup import CoordinatorTurnError, ensure_submission_setup
 from backend.tracing import CoordinatorTracer, cancellation_origin
 from backend.writeups import WriteupManager
 
@@ -130,8 +130,11 @@ async def _shutdown_services(
     if deps.analysis_gateway:
         await _guarded_step(tracer, "analysis_gateway.close", deps.analysis_gateway.close())
     if deps.writeup_manager:
-        await _guarded_step(tracer, "writeup_manager.wait_for_pending",
-                            deps.writeup_manager.wait_for_pending(timeout=5))
+        await _guarded_step(
+            tracer,
+            "writeup_manager.wait_for_pending",
+            deps.writeup_manager.wait_for_pending(timeout=5, cancel_on_timeout=True),
+        )
     _guarded_action(tracer, "cost_tracker.log_summary", cost_tracker.log_summary)
     await _guarded_step(tracer, "platform.close", platform.close())
     if tracer:
@@ -176,8 +179,9 @@ def build_deps(
             cost_tracker=cost_tracker,
         ),
     )
-    if hasattr(platform, "browser"):
-        platform.browser.tracer = deps.tracer
+    browser = getattr(platform, "browser", None)
+    if browser is not None:
+        browser.tracer = deps.tracer
 
     return platform, cost_tracker, deps
 
@@ -240,7 +244,7 @@ async def run_event_loop(
         await preparation.pause_and_wait()
         if deps.writeup_manager:
             await deps.writeup_manager.resume_pending(deps.challenges_root)
-        msg_server = await _start_msg_server(deps.operator_inbox, deps.msg_port)
+        msg_server = await _start_msg_server(deps.operator_inbox, deps.msg_port, poller=poller)
     except BaseException as exc:
         if deps.tracer:
             deps.tracer.event("startup_failed", stage="services",
@@ -317,6 +321,7 @@ async def run_event_loop(
             if not getattr(platform, "catalog_scan_generation", 0):
                 catalog_schedule.retry(last_status)
 
+        consecutive_turn_errors = 0
         while True:
             events = []
             wait_seconds = catalog_schedule.wait_seconds(time.monotonic()) if catalog_schedule else 5.0
@@ -566,6 +571,22 @@ async def run_event_loop(
                 await preparation.pause_and_wait()
                 try:
                     await turn_fn(msg)
+                    consecutive_turn_errors = 0
+                except CoordinatorTurnError as turn_exc:
+                    consecutive_turn_errors += 1
+                    logger.warning(
+                        "Coordinator turn failed (%d/3): %s",
+                        consecutive_turn_errors,
+                        turn_exc,
+                    )
+                    if deps.tracer:
+                        deps.tracer.event(
+                            "coordinator_turn_recovered",
+                            attempt=consecutive_turn_errors,
+                            error=str(turn_exc),
+                        )
+                    if consecutive_turn_errors >= 3:
+                        raise
                 finally:
                     preparation.resume()
                 if catalog_schedule is not None:
@@ -672,7 +693,8 @@ async def _queue_or_spawn_unsolved(deps: CoordinatorDeps, poller, preparation) -
 
 def _catalog_sources(platform: PlatformAdapter) -> list[dict]:
     try:
-        return list(platform.catalog_sources())
+        getter = getattr(platform, "catalog_sources", None)
+        return list(getter()) if callable(getter) else []
     except Exception as exc:
         logger.warning("Could not read catalog sources: %s", exc)
         return []
@@ -695,39 +717,63 @@ async def _catalog_backlog(platform: PlatformAdapter, solved: set[str]) -> list[
         return []
 
 
-async def _start_msg_server(inbox: asyncio.Queue, port: int = 0) -> asyncio.Server | None:
+async def _start_msg_server(inbox: asyncio.Queue, port: int = 0, *, poller: Any | None = None) -> asyncio.Server | None:
     """Start a tiny HTTP server that accepts operator messages via POST."""
+    max_body_bytes = 64 * 1024
+
+    def _http_json(status: str, payload: dict[str, Any]) -> bytes:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return (
+            f"HTTP/1.1 {status}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body_bytes
 
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             # Read HTTP request
             request_line = await asyncio.wait_for(reader.readline(), timeout=5)
             headers: dict[str, str] = {}
-            while True:
+            for _ in range(64):
                 line = await asyncio.wait_for(reader.readline(), timeout=5)
                 if line in (b"\r\n", b"\n", b""):
                     break
                 if b":" in line:
-                    k, v = line.decode().split(":", 1)
+                    k, v = line.decode("latin-1").split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            method = request_line.decode().split()[0] if request_line else ""
-            content_length = int(headers.get("content-length", 0))
+            # Block cross-origin browser requests (CSRF defense for localhost operator channel).
+            if headers.get("origin"):
+                writer.write(_http_json("403 Forbidden", {"error": "Cross-origin requests are not allowed"}))
+                await writer.drain()
+                return
 
-            if method == "POST" and content_length > 0:
-                body = await asyncio.wait_for(reader.read(content_length), timeout=5)
+            method = request_line.decode("latin-1").split()[0] if request_line.strip() else ""
+            try:
+                content_length = int(headers.get("content-length", "0"))
+            except ValueError:
+                content_length = -1
+
+            if content_length > max_body_bytes:
+                writer.write(_http_json("413 Payload Too Large", {"error": f"Body exceeds {max_body_bytes} bytes"}))
+            elif method == "POST" and content_length > 0:
+                body = await asyncio.wait_for(reader.readexactly(content_length), timeout=5)
                 try:
-                    data = json.loads(body)
-                    message = data.get("message", body.decode())
+                    data = json.loads(body.decode("utf-8"))
+                    message = data.get("message", body.decode("utf-8")) if isinstance(data, dict) else str(data)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     message = body.decode("utf-8", errors="replace")
 
-                inbox.put_nowait(message)
-                resp = json.dumps({"ok": True, "queued": message[:200]})
-                writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(resp)}\r\n\r\n{resp}".encode())
+                inbox.put_nowait(str(message))
+                if poller is not None and callable(getattr(poller, "wake", None)):
+                    poller.wake()
+                writer.write(_http_json("200 OK", {"ok": True, "queued": str(message)[:200]}))
             else:
-                resp = json.dumps({"error": "POST with JSON body required", "usage": "POST {\"message\": \"...\"}"})
-                writer.write(f"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {len(resp)}\r\n\r\n{resp}".encode())
+                writer.write(_http_json("400 Bad Request", {
+                    "error": "POST with JSON body required",
+                    "usage": 'POST {"message": "..."}',
+                }))
 
             await writer.drain()
         except Exception:

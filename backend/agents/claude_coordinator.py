@@ -588,10 +588,14 @@ async def run_claude_coordinator(
         finally:
             if deps.tracer:
                 if backend_call_id:
+                    end_status = "completed"
+                    if isinstance(backend_error, asyncio.CancelledError):
+                        end_status = "cancelled"
+                    elif backend_error is not None:
+                        end_status = "error"
                     deps.tracer.end_operation(
                         backend_call_id,
-                        "cancelled" if isinstance(backend_error, asyncio.CancelledError)
-                        else "error" if backend_error else "completed",
+                        end_status,
                         error=backend_error,
                     )
                 deps.tracer.close()

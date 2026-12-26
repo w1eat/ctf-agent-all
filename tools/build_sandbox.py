@@ -9,7 +9,6 @@ import sys
 import time
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
 
@@ -25,13 +24,16 @@ def run(args: list[str], *, capture: bool = False, timeout: int | None = None) -
     return result.stdout.strip() if capture else ""
 
 
-def preflight(min_free_gib: int) -> tuple[int, str]:
+def preflight(min_free_gib: int, *, check_free_space: bool = True) -> tuple[int, str]:
     try:
         run(["docker", "info", "--format", "{{.ServerVersion}}"], capture=True, timeout=20)
         root_dir = run(["docker", "info", "--format", "{{.DockerRootDir}}"],
                        capture=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
         raise RuntimeError("Docker Engine is unavailable. Start Docker Desktop first.") from exc
+    if not check_free_space:
+        print(f"Docker data root: {root_dir} (skipping build free-space check)", flush=True)
+        return 0, root_dir
     output = run(
         ["docker", "run", "--rm", "ubuntu:22.04", "df", "-B1", "--output=avail", "/"],
         capture=True, timeout=120,
@@ -54,7 +56,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.min_free_gib < 1:
         parser.error("--min-free-gib must be positive")
-    free_bytes, root_dir = preflight(args.min_free_gib)
+    free_bytes, root_dir = preflight(args.min_free_gib, check_free_space=not args.skip_build)
     started = time.monotonic()
     if not args.skip_build:
         run(["docker", "build", "--platform", "linux/amd64", "--progress=plain",

@@ -127,6 +127,30 @@ async def test_only_confirmed_matching_flags_schedule(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_local_runtime_verification_is_not_labelled_platform_confirmed(tmp_path, monkeypatch):
+    install_writer(monkeypatch)
+    manager = WriteupManager(settings(), default_model_spec="test/model")
+    challenge = tmp_path / "challenge"
+    result = solver_result(status="verified", verified_by=("local:end-to-end",))
+
+    async def manual_replay(*_args, **_kwargs):
+        return {
+            "status": "manual", "reason": "local verifier proof retained separately",
+            "command": "", "exit_code": None, "stdout": "", "stderr": "",
+        }
+
+    monkeypatch.setattr(manager, "_replay", manual_replay)
+    await manager.record_and_schedule(
+        challenge, ChallengeMeta(name="demo"), "FLAG{ok}", "locally_verified", result
+    )
+    await manager.wait_for_pending()
+    text = (challenge / "writeup.md").read_text(encoding="utf-8")
+    assert "本地端到端验证，未平台确认" in text
+    assert "平台确认" in text
+    assert "本地验证" in text
+
+
+@pytest.mark.asyncio
 async def test_platform_priority_manual_and_redaction(tmp_path, monkeypatch):
     install_writer(monkeypatch)
     manager = WriteupManager(settings(), default_model_spec="test/model")

@@ -8,7 +8,13 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from pydantic_ai import Agent, PromptedOutput, RunContext, capture_run_messages
-from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -47,14 +53,20 @@ from backend.solver_base import (
     FLAG_FOUND,
     GAVE_UP,
     NEEDS_INPUT,
+    PROVIDER_UNAVAILABLE,
+    QUOTA_ERROR,
     TIMED_OUT,
     SolverResult,
+    is_provider_unavailable,
+    is_quota_error,
+    validate_challenge_package,
 )
 from backend.tools.analysis import analysis_status, call_analysis_tool, list_analysis_tools
 from backend.tools.flag import confirm_submission, submit_artifact, submit_flag
 from backend.tools.interactive import interact_challenge
 from backend.tools.knowledge import read_knowledge, search_knowledge, stage_knowledge_script
 from backend.tools.sandbox import (
+    assign_experiment,
     bash,
     bash_checked,
     check_coordinator_request,
@@ -65,6 +77,7 @@ from backend.tools.sandbox import (
     report_candidate,
     report_experiment,
     request_coordinator,
+    verify_candidate,
     web_fetch,
     webhook_create,
     webhook_get_requests,
@@ -104,7 +117,10 @@ class TracingToolset(WrapperToolset[SolverDeps]):
         self.tracer.tool_call(name, tool_args, step)
 
         # Coordination reports are idempotent and should not trigger loop warnings.
-        coordination_tools = {"request_coordinator", "check_coordinator_request", "report_experiment", "report_candidate"}
+        coordination_tools = {
+            "request_coordinator", "check_coordinator_request", "report_experiment",
+            "report_candidate", "verify_candidate", "assign_experiment",
+        }
         with evidence_context(getattr(self.tracer, "evidence_recorder", None), name, step):
             result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
@@ -124,9 +140,9 @@ class TracingToolset(WrapperToolset[SolverDeps]):
         ):
             self.tracer.event("flag_confirmed", tool=name, step=step)
 
-        if name not in coordination_tools and step % 5 == 0 and ctx.deps.message_bus and isinstance(result, str):
+        if name not in coordination_tools and ctx.deps.message_bus and isinstance(result, str):
             from backend.tools.core import do_check_findings
-            findings_text = await do_check_findings(ctx.deps.message_bus, ctx.deps.model_spec)
+            findings_text = await do_check_findings(ctx.deps.message_bus, getattr(ctx.deps, "agent_id", "") or ctx.deps.model_spec)
             if findings_text and "No new findings" not in findings_text:
                 result = f"{result}\n\n---\n{findings_text}"
                 self.tracer.event("findings_injected", step=step)
@@ -136,7 +152,7 @@ class TracingToolset(WrapperToolset[SolverDeps]):
 
 def _build_toolset(deps: SolverDeps) -> FunctionToolset[SolverDeps]:
     """Build the raw toolset for a solver agent."""
-    tools = [bash, bash_checked, report_experiment, report_candidate, read_file, write_file, list_files, submit_flag, submit_artifact, confirm_submission, web_fetch,
+    tools = [bash, bash_checked, report_experiment, report_candidate, verify_candidate, assign_experiment, read_file, write_file, list_files, submit_flag, submit_artifact, confirm_submission, web_fetch,
              webhook_create, webhook_get_requests, check_findings, notify_coordinator, request_coordinator,
              check_coordinator_request]
     if callable(getattr(getattr(deps, "platform", None), "interact_challenge", None)):
@@ -179,6 +195,7 @@ class Solver:
         analysis_gateway: Any | None = None,
     ) -> None:
         self.model_spec = model_spec
+        self.agent_id = model_spec
         self.model_id = model_id_from_spec(model_spec)
         self.challenge_dir = challenge_dir
         self.meta = meta
@@ -198,7 +215,8 @@ class Solver:
         self.sandbox: DockerSandbox | None = sandbox or DockerSandbox(
             image=getattr(settings, "sandbox_image", "ctf-sandbox"),
             challenge_dir=challenge_dir,
-            memory_limit=getattr(settings, "container_memory_limit", "4g"),
+            memory_limit=getattr(settings, "container_memory_limit", "16g"),
+            run_id=str(getattr(settings, "challenge_run_id", "") or ""),
         )
         self.use_vision = supports_vision(model_spec)
         self.deps = SolverDeps(
@@ -226,6 +244,7 @@ class Solver:
         self.agent_name = f"{meta.name}/{self.model_id}"
         self._agent: Agent[SolverDeps, SolverOutput] | None = None
         self._messages: list = []
+        self._pending_bump_insights: str | None = None
         self._step_count = [0]  # mutable ref shared with TracingToolset
         self._attempt_start_step = [0]
         self._flag: str | None = None
@@ -241,7 +260,7 @@ class Solver:
         """Start the sandbox and build the agent."""
         self._validate_challenge_package()
         assert self.sandbox is not None
-        if not self.sandbox._container:
+        if not getattr(self.sandbox, "_container", None):
             await self.sandbox.start()
         self.deps.workspace_dir = self.sandbox.workspace_dir
 
@@ -259,6 +278,7 @@ class Solver:
             container_arch=container_arch,
             knowledge_context=self.knowledge_context,
             role=self.role,
+            agent_roster=getattr(self, "agent_roster", ""),
             has_analysis_tools=self.analysis_gateway is not None,
             has_ghidra=ghidra_result.exit_code == 0,
             has_coordinator=self.deps.request_coordinator is not None,
@@ -294,21 +314,7 @@ class Solver:
 
     def _validate_challenge_package(self) -> None:
         """Fail before Docker/model startup when the current package is incomplete."""
-        from pathlib import Path
-
-        distfiles = Path(self.challenge_dir) / "distfiles"
-        has_files = bool(list_distfiles(self.challenge_dir))
-        has_remote = bool(self.meta.connection_info or self.meta.environment)
-        mode = (self.meta.challenge_mode or "").lower()
-        if mode in {"attachment", "hybrid"} and not has_files:
-            raise RuntimeError("ChallengeNotReadyError: attachment package is empty")
-        if mode == "remote" and not has_remote:
-            raise RuntimeError("ChallengeNotReadyError: remote environment is missing")
-        if mode in {"", "unknown"} and not has_files and not has_remote:
-            raise RuntimeError(
-                f"ChallengeNotReadyError: no attachment or environment for {self.meta.name}; "
-                f"expected {distfiles}"
-            )
+        validate_challenge_package(self.challenge_dir, self.meta)
 
     async def run_until_done_or_gave_up(self) -> SolverResult:
         """Run the solver loop until flag found, gave up, or cancelled."""
@@ -327,6 +333,32 @@ class Solver:
             self._exp_run_command = ""
 
         self._attempt_start_step[0] = self._step_count[0]
+        agent_usage_before = self.cost_tracker.by_agent.get(self.agent_name)
+        cost_before = agent_usage_before.cost_usd if agent_usage_before else 0.0
+        steps_before = self._step_count[0]
+
+        def _delta() -> tuple[int, float]:
+            usage_now = self.cost_tracker.by_agent.get(self.agent_name)
+            cost_now = usage_now.cost_usd if usage_now else 0.0
+            return self._step_count[0] - steps_before, max(0.0, cost_now - cost_before)
+
+        self._sanitize_messages()
+        pending_insights = getattr(self, "_pending_bump_insights", None)
+        if not self._messages and pending_insights:
+            user_prompt = (
+                "Solve this CTF challenge.\n\n"
+                "Additional context and instructions for this attempt:\n\n"
+                f"{pending_insights}"
+            )
+            self._pending_bump_insights = None
+        elif not self._messages:
+            user_prompt = "Solve this CTF challenge."
+        elif pending_insights:
+            self._messages.append(self._build_bump_request(pending_insights))
+            self._pending_bump_insights = None
+            user_prompt = "Continue solving."
+        else:
+            user_prompt = "Continue solving."
 
         try:
             from pydantic_ai.usage import RunUsage, UsageLimits
@@ -340,7 +372,7 @@ class Solver:
             with capture_run_messages() as messages:
                 try:
                     run_coro = self._agent.run(
-                        "Solve this CTF challenge." if not self._messages else "Continue solving.",
+                        user_prompt,
                         deps=self.deps,
                         message_history=self._messages or None,
                         usage=usage,
@@ -396,29 +428,39 @@ class Solver:
                 self._confirmed = True
                 self._flag = self.deps.confirmed_flag
 
+            run_steps, run_cost = _delta()
             if self._confirmed and self._flag:
-                return self._result(FLAG_FOUND)
+                return self._result(FLAG_FOUND, run_steps=run_steps, run_cost=run_cost)
             if self._flag:
-                return self._result(CANDIDATE_FOUND)
-            return self._result(GAVE_UP)
+                return self._result(CANDIDATE_FOUND, run_steps=run_steps, run_cost=run_cost)
+            return self._result(GAVE_UP, run_steps=run_steps, run_cost=run_cost)
 
         except asyncio.CancelledError:
-            return self._result(CANCELLED)
+            run_steps, run_cost = _delta()
+            return self._result(CANCELLED, run_steps=run_steps, run_cost=run_cost)
         except TimeoutError:
             self._findings = "Solver attempt timed out"
-            return self._result(TIMED_OUT)
+            run_steps, run_cost = _delta()
+            return self._result(TIMED_OUT, run_steps=run_steps, run_cost=run_cost)
         except (ToolBudgetExceededError, CostBudgetExceededError) as e:
             self._findings = str(e)
-            return self._result(BUDGET_EXHAUSTED)
+            run_steps, run_cost = _delta()
+            return self._result(BUDGET_EXHAUSTED, run_steps=run_steps, run_cost=run_cost)
         except Exception as e:
             logger.error(f"[{self.agent_name}] Error: {e}", exc_info=True)
+            error_str = str(e)
             self._findings = f"Error: {e}"
-            self.tracer.event("error", error=str(e))
-            return self._result(ERROR)
+            self.tracer.event("error", error=error_str)
+            run_steps, run_cost = _delta()
+            if is_quota_error(error_str):
+                return self._result(QUOTA_ERROR, run_steps=run_steps, run_cost=run_cost)
+            if is_provider_unavailable(error_str):
+                return self._result(PROVIDER_UNAVAILABLE, run_steps=run_steps, run_cost=run_cost)
+            return self._result(ERROR, run_steps=run_steps, run_cost=run_cost)
 
-    def bump(self, insights: str) -> None:
-        """Inject insights from siblings and prepare to resume."""
-        bump_msg = ModelRequest(
+    @staticmethod
+    def _build_bump_request(insights: str) -> ModelRequest:
+        return ModelRequest(
             parts=[
                 UserPromptPart(
                     content=(
@@ -431,7 +473,51 @@ class Solver:
                 )
             ]
         )
-        self._messages.append(bump_msg)
+
+    @staticmethod
+    def _clean_message_history(messages: list[Any]) -> list[Any]:
+        """Drop trailing empty requests or unanswered tool calls that break follow-up API turns."""
+        cleaned = list(messages)
+        while cleaned:
+            last = cleaned[-1]
+            if isinstance(last, ModelRequest):
+                if not last.parts:
+                    cleaned.pop()
+                    continue
+                if len(cleaned) >= 2 and isinstance(cleaned[-2], ModelResponse):
+                    prev_call_ids = {
+                        part.tool_call_id for part in cleaned[-2].parts if isinstance(part, ToolCallPart)
+                    }
+                    if prev_call_ids:
+                        returned_ids = {
+                            part.tool_call_id for part in last.parts if isinstance(part, ToolReturnPart)
+                        }
+                        if not prev_call_ids.issubset(returned_ids):
+                            cleaned.pop()
+                            cleaned.pop()
+                            continue
+                break
+            if isinstance(last, ModelResponse) and any(isinstance(part, ToolCallPart) for part in last.parts):
+                cleaned.pop()
+                continue
+            break
+        return cleaned
+
+    def _sanitize_messages(self) -> None:
+        self._messages = self._clean_message_history(self._messages)
+
+    def bump(self, insights: str) -> None:
+        """Inject insights from siblings and prepare to resume without dropping system_prompt."""
+        self._sanitize_messages()
+        if self._messages:
+            self._messages.append(self._build_bump_request(insights))
+        else:
+            # Keep _messages empty before the first run so Pydantic AI injects system_prompt.
+            self._pending_bump_insights = (
+                f"{self._pending_bump_insights}\n\n{insights}"
+                if self._pending_bump_insights
+                else insights
+            )
         self.loop_detector.reset()
         self.tracer.event("bump", insights_chars=len(insights))
         logger.info(f"[{self.agent_name}] Bumped with sibling insights")

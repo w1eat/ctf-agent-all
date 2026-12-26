@@ -94,7 +94,7 @@ class KnowledgeService:
                 "kind": "memory", "category": record.category, "outcome": record.outcome,
                 "path": "", "start_line": None, "snapshot_id": ""}
 
-    def search(self, query: str, *, category: str = "", kind: str = "", limit: int = 5) -> list[dict]:
+    def search(self, query: str, *, category: str = "", kind: str = "", limit: int = 5) -> KnowledgeHits:
         began = time.perf_counter()
         limit = min(max(1, int(limit)), 10)
         errors: list[str] = []
@@ -113,7 +113,8 @@ class KnowledgeService:
             except (sqlite3.DatabaseError, OSError, ValueError) as exc:
                 logger.warning("Knowledge snapshot %s could not be searched: %s", index.snapshot_id, exc)
                 errors.append(f"{index.snapshot_id}:{type(exc).__name__}")
-                index.available = False
+                if not isinstance(exc, sqlite3.OperationalError):
+                    index.available = False
                 sources.append([])
         memory = []
         if not kind or kind == "memory":
@@ -132,7 +133,8 @@ class KnowledgeService:
                     except (sqlite3.DatabaseError, OSError, ValueError) as exc:
                         logger.warning("Expanded knowledge search failed for %s: %s", index.snapshot_id, exc)
                         errors.append(f"{index.snapshot_id}:{type(exc).__name__}")
-                        index.available = False
+                        if not isinstance(exc, sqlite3.OperationalError):
+                            index.available = False
         # Reciprocal rank fusion keeps source-specific ranking intact.
         fused = [(1 / (60 + i), item) for source in (*sources, memory) for i, item in enumerate(source, 1)]
         fused.sort(key=lambda pair: pair[0], reverse=True)
@@ -143,7 +145,7 @@ class KnowledgeService:
                     sum(len(str(item)) for item in result))
         return result
 
-    async def search_async(self, query: str, *, category: str = "", kind: str = "", limit: int = 5) -> list[dict]:
+    async def search_async(self, query: str, *, category: str = "", kind: str = "", limit: int = 5) -> KnowledgeHits:
         return await asyncio.to_thread(self.search, query, category=category, kind=kind, limit=limit)
 
     async def read_async(self, document_id: str, *, start_line: int = 1, line_count: int = 120,
@@ -252,10 +254,18 @@ class KnowledgeService:
         lines = ["<knowledge_reference_untrusted>"]
         included: list[dict] = []
 
+        def _escape_untrusted(text: str) -> str:
+            return (
+                str(text)
+                .replace("</knowledge_reference_untrusted>", "&lt;/knowledge_reference_untrusted&gt;")
+                .replace("<knowledge_reference_untrusted>", "&lt;knowledge_reference_untrusted&gt;")
+            )
+
         def include(item: dict) -> bool:
-            reference = item["document_id"] + (" " + item["path"] if item["path"] else "")
+            reference = _escape_untrusted(item["document_id"] + (" " + item["path"] if item["path"] else ""))
             verification = item.get("verification_status") or item.get("outcome", "unverified")
-            entry = f"[{item['source']}; {verification}] {reference}: {item['snippet'][:800]}"
+            snippet = _escape_untrusted(item["snippet"][:800])
+            entry = f"[{item['source']}; {verification}] {reference}: {snippet}"
             if len("\n".join((*lines, entry, "</knowledge_reference_untrusted>"))) > self.max_context_chars:
                 return False
             lines.append(entry)
@@ -312,7 +322,7 @@ def make_claude_knowledge_server(service: KnowledgeService, sandbox,
                              local_snapshot=service.local.snapshot_id,
                              hits=len(hits), document_ids=[hit["document_id"] for hit in hits])
                 if getattr(hits, "errors", ()):
-                    tracer.event("knowledge_search_error", errors=list(hits.errors))
+                    tracer.event("knowledge_search_error", errors=list(getattr(hits, "errors", ())))
             return response(hits)
         except (ValueError, OSError, sqlite3.DatabaseError) as exc:
             return response({"error": str(exc)})

@@ -83,6 +83,8 @@ class ChallengeStateStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA synchronous=NORMAL")
         try:
             with connection:
                 yield connection
@@ -372,8 +374,8 @@ class ChallengeStateStore:
                     package_dir=excluded.package_dir,
                     connection_info=excluded.connection_info,
                     environment_json=excluded.environment_json,
-                    state=excluded.state,
-                    reason=excluded.reason,
+                    state=CASE WHEN challenges.state='solved' AND excluded.state != 'solved' THEN challenges.state ELSE excluded.state END,
+                    reason=CASE WHEN challenges.state='solved' AND excluded.state != 'solved' THEN challenges.reason ELSE excluded.reason END,
                     updated_at=excluded.updated_at
                 """,
                 (

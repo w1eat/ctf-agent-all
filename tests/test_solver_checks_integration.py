@@ -90,7 +90,7 @@ async def test_codex_dispatch_exposes_scoped_report_and_checked_execution():
     solver.notify_coordinator = None
     solver.report_candidate = None
     names = {item["name"] for item in SANDBOX_TOOLS}
-    assert {"bash_checked", "report_experiment", "report_candidate"} <= names
+    assert {"bash_checked", "report_experiment", "report_candidate", "verify_candidate", "assign_experiment"} <= names
 
     rejected = json.loads(await solver._exec_tool("report_experiment", experiment("one", "candidate_rejected")))
     assert rejected["review_requested"] and rejected["hypothesis_status"] == "open"
@@ -98,6 +98,15 @@ async def test_codex_dispatch_exposes_scoped_report_and_checked_execution():
     output = await solver._exec_tool("bash_checked", {"preflight_command": "selftest-fails", "command": "expensive"})
     assert "command skipped" in output and len(solver.sandbox.commands) == 1
     assert "No live candidate channel" in await solver._exec_tool("report_candidate", {"flag": "FLAG{x}"})
+    assigned = []
+
+    async def assign(target, test):
+        assigned.append((target, test))
+        return "queued"
+
+    solver.assign_experiment = assign
+    assert await solver._exec_tool("assign_experiment", {"target_agent_id": "worker-1", "experiment": "test layout"}) == "queued"
+    assert assigned == [("worker-1", "test layout")]
 
 
 @pytest.mark.asyncio
@@ -144,6 +153,8 @@ async def test_claude_exposes_checks_without_coordinator(tmp_path, monkeypatch):
         assert "mcp__solver_checks__bash_checked" in sdk_options.allowed_tools
         assert "mcp__solver_checks__report_experiment" in sdk_options.allowed_tools
         assert "mcp__solver_checks__report_candidate" in sdk_options.allowed_tools
+        assert "mcp__solver_checks__verify_candidate" in sdk_options.allowed_tools
+        assert "mcp__solver_checks__assign_experiment" in sdk_options.allowed_tools
         assert "solver_checks" in sdk_options.mcp_servers
         hook = sdk_options.hooks["PreToolUse"][0].hooks[0]
         assert await hook({"hook_event_name": "PreToolUse", "tool_name": "mcp__solver_checks__report_experiment",
@@ -152,6 +163,12 @@ async def test_claude_exposes_checks_without_coordinator(tmp_path, monkeypatch):
         assert json.loads(response["content"][0]["text"])["review_requested"]
         response = await handlers["report_candidate"]({"flag": "FLAG{x}", "evidence": "target response"})
         assert "No live candidate channel" in response["content"][0]["text"]
+        response = await handlers["verify_candidate"](
+            {"flag": "FLAG{x}", "role": "delivery", "data_flow_path": "/flow.json", "command": "verify"}
+        )
+        assert "unavailable" in response["content"][0]["text"].lower()
+        response = await handlers["assign_experiment"]({"target_agent_id": "worker", "experiment": "test"})
+        assert "unavailable" in response["content"][0]["text"]
         response = await handlers["bash_checked"]({"preflight_command": "selftest-fails", "command": "expensive",
                                                    "timeout_seconds": 60, "preflight_timeout_seconds": 15})
         assert "command skipped" in response["content"][0]["text"]
@@ -181,7 +198,10 @@ def test_prompt_names_checks_for_each_solver_backend():
     assert "`mcp__solver_checks__report_experiment`" in claude
     assert "`mcp__solver_checks__bash_checked`" in claude
     assert "`report_candidate`" in named and "`mcp__solver_checks__report_candidate`" in claude
+    assert "`verify_candidate`" in named and "`mcp__solver_checks__verify_candidate`" in claude
     assert "do not wait for a full writeup" in named.lower()
+    strategy = build_prompt(meta, [], role="strategy_analysis", agent_roster="- worker-1: recon")
+    assert "`assign_experiment`" in strategy and "worker-1" in strategy
 
 
 @pytest.mark.asyncio
@@ -207,7 +227,7 @@ async def test_only_an_observed_rejection_gets_scoped_review_guidance():
 def test_pydantic_toolset_registers_both_checks():
     deps = SimpleNamespace(platform=None, use_vision=False, analysis_gateway=None, knowledge_service=None)
     toolset = _build_toolset(deps)
-    assert {"bash_checked", "report_experiment", "report_candidate"} <= set(toolset.tools)
+    assert {"bash_checked", "report_experiment", "report_candidate", "verify_candidate", "assign_experiment"} <= set(toolset.tools)
 
 
 @pytest.mark.asyncio

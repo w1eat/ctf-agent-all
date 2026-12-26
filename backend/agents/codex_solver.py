@@ -14,17 +14,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import itertools
 import json
 import logging
 import sqlite3
 import time
 from typing import Any
 
+from backend.agents.codex_rpc import MAX_JSONRPC_LINE_BYTES, CodexRpcMixin
 from backend.cost_tracker import CostTracker
 from backend.hypothesis_tracking import HypothesisTracker
 from backend.loop_detect import LoopDetector
-from backend.models import model_id_from_spec, supports_vision
+from backend.models import effort_from_spec, model_id_from_spec, supports_vision
 from backend.output_types import solver_output_json_schema
 from backend.platforms.base import PlatformAdapter
 from backend.prompts import ChallengeMeta, build_prompt, list_distfiles
@@ -39,9 +39,14 @@ from backend.solver_base import (
     FLAG_FOUND,
     GAVE_UP,
     NEEDS_INPUT,
+    PROVIDER_UNAVAILABLE,
     QUOTA_ERROR,
     TIMED_OUT,
     SolverResult,
+    extract_structured_output,
+    is_provider_unavailable,
+    is_quota_error,
+    validate_challenge_package,
 )
 from backend.tools.core import (
     do_bash,
@@ -57,18 +62,17 @@ from backend.tools.knowledge import KNOWLEDGE_TOOL_SPECS
 from backend.tracing import SolverTracer
 from backend.writeup_evidence import evidence_context
 
-logger = logging.getLogger(__name__)
 
-_rpc_counter = itertools.count(1)
+def _provider_unavailable(error: str) -> bool:
+    return is_provider_unavailable(error)
+
+
+logger = logging.getLogger(__name__)
 
 # Per-model reasoning effort (only for models that support it)
 REASONING_EFFORT: dict[str, str] = {
     "gpt-5.3-codex": "xhigh",
 }
-
-
-def _next_id() -> int:
-    return next(_rpc_counter)
 
 
 # DynamicToolSpec[] for thread/start
@@ -114,12 +118,38 @@ SANDBOX_TOOLS = [
         },
     },
     {
+        "name": "assign_experiment",
+        "description": "Assign a specific distinguishing test to an active solver agent.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"target_agent_id": {"type": "string"}, "experiment": {"type": "string"}},
+            "required": ["target_agent_id", "experiment"],
+        },
+    },
+    {
         "name": "report_candidate",
         "description": "Immediately report an unverified candidate and its observed source without submitting it.",
         "inputSchema": {
             "type": "object",
             "properties": {"flag": {"type": "string"}, "evidence": {"type": "string", "default": ""}},
             "required": ["flag"],
+        },
+    },
+    {
+        "name": "verify_candidate",
+        "description": "Run a runtime-owned end-to-end verifier. It requires an observed data-flow file, exits zero, and emits the exact candidate before authorization.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "flag": {"type": "string"},
+                "role": {"type": "string", "enum": ["intermediate", "structural", "delivery"], "default": "delivery"},
+                "data_flow_path": {"type": "string"},
+                "command": {"type": "string"},
+                "verifier_name": {"type": "string", "default": "end-to-end"},
+                "kind": {"type": "string", "enum": ["local", "independent"], "default": "local"},
+                "timeout_seconds": {"type": "integer", "default": 120},
+            },
+            "required": ["flag", "data_flow_path", "command"],
         },
     },
     {
@@ -198,7 +228,7 @@ SANDBOX_TOOLS = [
 ]
 
 
-class CodexSolver:
+class CodexSolver(CodexRpcMixin):
     """Codex solver speaking the actual app-server JSON-RPC 2.0 protocol."""
 
     def __init__(
@@ -221,14 +251,19 @@ class CodexSolver:
         analysis_gateway=None,
         check_coordinator_request=None,
         report_candidate=None,
+        verify_candidate=None,
+        rejection_fn=None,
     ) -> None:
         self.model_spec = model_spec
+        self.agent_id = model_spec
         self.model_id = model_id_from_spec(model_spec)
         self.challenge_dir = challenge_dir
         self.meta = meta
         self.message_bus = message_bus
         self.notify_coordinator = notify_coordinator
         self.report_candidate = report_candidate
+        self.verify_candidate = verify_candidate
+        self.assign_experiment = None
         self.request_coordinator = request_coordinator
         self.check_coordinator_request = check_coordinator_request
         self.knowledge_context = knowledge_context
@@ -245,11 +280,13 @@ class CodexSolver:
         self.no_submit = no_submit
         self.submit_fn = submit_fn
         self.confirmation_fn = confirmation_fn
+        self.rejection_fn = rejection_fn
 
         self.sandbox: DockerSandbox | None = DockerSandbox(
             image=getattr(settings, "sandbox_image", "ctf-sandbox"),
             challenge_dir=challenge_dir,
-            memory_limit=getattr(settings, "container_memory_limit", "4g"),
+            memory_limit=getattr(settings, "container_memory_limit", "16g"),
+            run_id=str(getattr(settings, "challenge_run_id", "") or ""),
         )
         self.use_vision = supports_vision(model_spec)
         self.loop_detector = LoopDetector()
@@ -264,8 +301,7 @@ class CodexSolver:
         }
         self.agent_name = f"{meta.name}/{self.model_id}"
 
-        self._proc: asyncio.subprocess.Process | None = None
-        self._thread_id: str | None = None
+        self._init_rpc_transport()
         self._step_count = 0
         self._attempt_step_start = 0
         self._flag: str | None = None
@@ -281,11 +317,9 @@ class CodexSolver:
         self._structured_output: dict | None = None
         self._turn_error: str | None = None
         self._compact_requested = False
-        self._pending_responses: dict[int, asyncio.Future] = {}
-        self._reader_task: asyncio.Task | None = None
         self._turn_done: asyncio.Event = asyncio.Event()
         from backend.solver_mcp import BROKER_TOOL_SPECS
-        self._dynamic_tools = [*SANDBOX_TOOLS]
+        self._dynamic_tools: list[dict[str, Any]] = [*SANDBOX_TOOLS]
         if callable(getattr(platform, "interact_challenge", None)):
             self._dynamic_tools.append({
                 "name": "interact_challenge",
@@ -304,7 +338,8 @@ class CodexSolver:
     async def start(self) -> None:
         self._validate_challenge_package()
         assert self.sandbox is not None
-        await self.sandbox.start()
+        if not getattr(self.sandbox, "_container", None):
+            await self.sandbox.start()
 
         arch_result = await self.sandbox.exec("uname -m", timeout_s=10)
         container_arch = arch_result.stdout.strip() or "unknown"
@@ -319,6 +354,7 @@ class CodexSolver:
             has_named_tools=True,
             knowledge_context=self.knowledge_context,
             role=self.role,
+            agent_roster=getattr(self, "agent_roster", ""),
             has_analysis_tools=self.analysis_gateway is not None,
             has_ghidra=ghidra_result.exit_code == 0,
             has_coordinator=self.request_coordinator is not None,
@@ -329,6 +365,7 @@ class CodexSolver:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            limit=MAX_JSONRPC_LINE_BYTES,
         )
 
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -360,7 +397,7 @@ class CodexSolver:
             "dynamicTools": self._dynamic_tools,
         }
         # Reasoning effort for models that support it
-        reasoning = REASONING_EFFORT.get(self.model_id)
+        reasoning = effort_from_spec(self.model_spec) or REASONING_EFFORT.get(self.model_id)
         if reasoning:
             thread_params["reasoningEffort"] = reasoning
         resp = await self._rpc("thread/start", thread_params)
@@ -374,163 +411,140 @@ class CodexSolver:
         logger.info(f"[{self.agent_name}] Codex solver started (thread={self._thread_id})")
 
     def _validate_challenge_package(self) -> None:
-        from pathlib import Path
+        validate_challenge_package(self.challenge_dir, self.meta)
 
-        has_files = bool(list_distfiles(self.challenge_dir))
-        has_remote = bool(self.meta.connection_info or self.meta.environment)
-        mode = (self.meta.challenge_mode or "").lower()
-        if mode in {"attachment", "hybrid"} and not has_files:
-            raise RuntimeError("ChallengeNotReadyError: attachment package is empty")
-        if mode == "remote" and not has_remote:
-            raise RuntimeError("ChallengeNotReadyError: remote environment is missing")
-        if mode in {"", "unknown"} and not has_files and not has_remote:
-            raise RuntimeError(
-                f"ChallengeNotReadyError: no attachment or environment for {self.meta.name}; "
-                f"expected {Path(self.challenge_dir) / 'distfiles'}"
-            )
-
-    async def _rpc(self, method: str, params: dict | None = None) -> dict:
-        assert self._proc and self._proc.stdin
-        msg_id = _next_id()
-        msg: dict[str, Any] = {"id": msg_id, "method": method}
-        if params:
-            msg["params"] = params
-
-        future: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
-        self._pending_responses[msg_id] = future
-
-        self._proc.stdin.write((json.dumps(msg) + "\n").encode())
-        await self._proc.stdin.drain()
+    async def _request_compaction(self, total_tokens: int, context_window: int) -> None:
         try:
-            return await asyncio.wait_for(future, timeout=300)
-        finally:
-            self._pending_responses.pop(msg_id, None)
+            await self._rpc("thread/compact/start", {"threadId": self._thread_id})
+            self.tracer.event("compact_requested", tokens=total_tokens, window=context_window)
+        except Exception as e:
+            logger.warning(f"[{self.agent_name}] Compaction request failed: {e}")
 
-    async def _respond_to_request(self, request_id: int, result: Any) -> None:
-        """Send a JSON-RPC response to a server request (e.g. item/tool/call)."""
-        assert self._proc and self._proc.stdin
-        resp = {"id": request_id, "result": result}
-        self._proc.stdin.write((json.dumps(resp) + "\n").encode())
-        await self._proc.stdin.drain()
-
-    async def _send_notification(self, method: str, params: dict | None = None) -> None:
-        """Send a JSON-RPC notification (no id, no response expected)."""
-        assert self._proc and self._proc.stdin
-        msg: dict[str, Any] = {"method": method}
-        if params:
-            msg["params"] = params
-        self._proc.stdin.write((json.dumps(msg) + "\n").encode())
-        await self._proc.stdin.drain()
+    async def _shutdown_proc(self) -> None:
+        await self._shutdown_rpc_transport("Codex app-server transport stopped")
 
     async def _read_loop(self) -> None:
         """Read JSON-RPC messages: responses, notifications, and server requests."""
         assert self._proc and self._proc.stdout
-        while True:
-            line = await self._proc.stdout.readline()
-            if not line:
-                self._turn_done.set()
-                break
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        try:
+            while True:
+                line = await self._proc.stdout.readline()
+                if not line:
+                    err = ConnectionError("Codex app-server exited unexpectedly")
+                    self._fail_pending(err)
+                    if not self._turn_done.is_set() and self._turn_error is None:
+                        self._turn_error = str(err)
+                    self._turn_done.set()
+                    break
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
-            msg_id = msg.get("id")
-            if msg_id is not None and ("result" in msg or "error" in msg):
-                future = self._pending_responses.pop(msg_id, None)
-                if future and not future.done():
-                    if "error" in msg:
-                        err = msg["error"]
-                        logger.error(f"[{self.agent_name}] RPC error: {err}")
-                        future.set_exception(RuntimeError(f"Codex RPC error: {err}"))
-                    else:
-                        future.set_result(msg)
-                continue
+                msg_id = msg.get("id")
+                if msg_id is not None and ("result" in msg or "error" in msg):
+                    future = self._pending_responses.pop(msg_id, None)
+                    if future and not future.done():
+                        if "error" in msg:
+                            err = msg["error"]
+                            logger.error(f"[{self.agent_name}] RPC error: {err}")
+                            future.set_exception(RuntimeError(f"Codex RPC error: {err}"))
+                        else:
+                            future.set_result(msg)
+                    continue
 
-            method = msg.get("method", "")
-            params = msg.get("params", {})
+                method = msg.get("method", "")
+                params = msg.get("params", {})
 
-            # Server request: dynamic tool call
-            if method == "item/tool/call" and msg_id is not None:
-                await self._handle_tool_call(msg_id, params)
+                # Server request: dynamic tool call (dispatch asynchronously so _read_loop stays live)
+                if method == "item/tool/call" and msg_id is not None:
+                    self._spawn_bg_task(self._handle_tool_call(msg_id, params))
 
-            # Notification: item completed — assistant text arrives here
-            elif method == "item/completed":
-                item = params.get("item", params)
-                if item.get("type") == "agentMessage":
-                    text = item.get("text", "")
-                    phase = item.get("phase")  # "commentary" | "final_answer" | null
-                    if text:
-                        self._findings = text[:2000]
-                        if phase != "commentary" and text.lstrip()[:1] == "{":
-                            try:
-                                parsed = json.loads(text)
-                                if isinstance(parsed, dict) and "type" in parsed:
+                # Reject unsupported server requests instead of deadlocking app-server
+                elif msg_id is not None and method:
+                    logger.warning(f"[{self.agent_name}] Rejecting unsupported server request: {method}")
+                    self._spawn_bg_task(
+                        self._respond_error(msg_id, -32601, f"Unsupported server request: {method}")
+                    )
+
+                # Notification: item completed — assistant text arrives here
+                elif method == "item/completed":
+                    item = params.get("item", params)
+                    if item.get("type") == "agentMessage":
+                        text = item.get("text", "")
+                        phase = item.get("phase")  # "commentary" | "final_answer" | null
+                        if text:
+                            self._findings = text[:2000]
+                            if phase != "commentary":
+                                parsed = extract_structured_output(text)
+                                if parsed is not None:
                                     self._structured_output = parsed
-                            except (json.JSONDecodeError, ValueError):
-                                pass
 
-            # Notification: turn completed — signals the turn is done
-            elif method == "turn/completed":
-                turn = params.get("turn", {})
-                status = turn.get("status", "")
-                if status == "failed":
-                    error = turn.get("error", {})
-                    if isinstance(error, dict):
-                        # Include all error fields for robust quota classification
-                        parts = [error.get("message", "unknown error")]
-                        codex_info = error.get("codexErrorInfo", {})
-                        if isinstance(codex_info, dict):
-                            parts.append(str(codex_info))
-                        additional = error.get("additionalDetails")
-                        if additional:
-                            parts.append(str(additional))
-                        error_msg = " | ".join(parts)
+                # Notification: turn completed — signals the turn is done
+                elif method == "turn/completed":
+                    turn = params.get("turn", {})
+                    status = turn.get("status", "")
+                    if status == "failed":
+                        error = turn.get("error", {})
+                        if isinstance(error, dict):
+                            # Include all error fields for robust quota classification
+                            parts = [error.get("message", "unknown error")]
+                            codex_info = error.get("codexErrorInfo", {})
+                            if isinstance(codex_info, dict):
+                                parts.append(str(codex_info))
+                            additional = error.get("additionalDetails")
+                            if additional:
+                                parts.append(str(additional))
+                            error_msg = " | ".join(parts)
+                        else:
+                            error_msg = str(error)
+                        self._turn_error = error_msg
+                        logger.error(f"[{self.agent_name}] Turn failed: {error_msg}")
+                        self.tracer.event("turn_failed", error=error_msg, step=self._step_count)
+                        previous = self._findings.strip()
+                        self._findings = (previous[:1950] + " | Turn failed") if previous else f"Turn failed: {error_msg}"
+                        self._structured_output = None
                     else:
-                        error_msg = str(error)
-                    self._turn_error = error_msg
-                    logger.error(f"[{self.agent_name}] Turn failed: {error_msg}")
-                    self.tracer.event("turn_failed", error=error_msg, step=self._step_count)
-                    previous = self._findings.strip()
-                    self._findings = (previous[:1950] + " | Turn failed") if previous else f"Turn failed: {error_msg}"
-                    self._structured_output = None
-                else:
-                    self._turn_error = None
-                self._turn_done.set()
+                        self._turn_error = None
+                    self._turn_done.set()
 
-            # Notification: token usage updated
-            # params: {threadId, turnId, tokenUsage: {last: TokenUsageBreakdown, total: TokenUsageBreakdown}}
-            elif method == "thread/tokenUsage/updated":
-                token_usage = params.get("tokenUsage", {})
-                total = token_usage.get("total", {})
+                # Notification: token usage updated
+                # params: {threadId, turnId, tokenUsage: {last: TokenUsageBreakdown, total: TokenUsageBreakdown}}
+                elif method == "thread/tokenUsage/updated":
+                    token_usage = params.get("tokenUsage", {})
+                    total = token_usage.get("total", {})
 
-                # Proactive compaction at 70% context window (only for small-context models like spark)
-                context_window = token_usage.get("modelContextWindow")
-                total_tokens = total.get("totalTokens", 0)
-                if context_window and context_window < 200_000 and total_tokens > context_window * 0.7 and not self._compact_requested:
+                    # Proactive compaction at 70% context window (async so _read_loop does not self-deadlock)
+                    context_window = token_usage.get("modelContextWindow")
+                    total_tokens = total.get("totalTokens", 0)
+                    if context_window and context_window < 200_000 and total_tokens > context_window * 0.7 and not self._compact_requested:
                         self._compact_requested = True
                         logger.info(f"[{self.agent_name}] Requesting compaction ({total_tokens}/{context_window} tokens)")
-                        try:
-                            await self._rpc("thread/compact/start", {"threadId": self._thread_id})
-                            self.tracer.event("compact_requested", tokens=total_tokens, window=context_window)
-                        except Exception as e:
-                            logger.warning(f"[{self.agent_name}] Compaction request failed: {e}")
+                        self._spawn_bg_task(self._request_compaction(total_tokens, context_window))
 
-                if not hasattr(self, "_usage_ledger"):
-                    self._usage_ledger = CodexUsage(self.cost_tracker, self.agent_name, self.model_id)
-                self._usage_ledger.observe(params)
-                agent_usage = self.cost_tracker.by_agent.get(self.agent_name)
-                self._cost_usd = agent_usage.cost_usd if agent_usage else 0.0
-                self.tracer.usage(
-                    total.get("inputTokens", 0),
-                    total.get("outputTokens", 0),
-                    total.get("cachedInputTokens", 0),
-                    self._cost_usd,
-                )
-                max_cost = float(getattr(self.settings, "solver_max_cost_usd", 0) or 0)
-                if max_cost and self._cost_usd >= max_cost:
-                    self._budget_exhausted = True
-                    self._turn_done.set()
+                    if not hasattr(self, "_usage_ledger"):
+                        self._usage_ledger = CodexUsage(self.cost_tracker, self.agent_name, self.model_id)
+                    self._usage_ledger.observe(params)
+                    agent_usage = self.cost_tracker.by_agent.get(self.agent_name)
+                    self._cost_usd = agent_usage.cost_usd if agent_usage else 0.0
+                    self.tracer.usage(
+                        total.get("inputTokens", 0),
+                        total.get("outputTokens", 0),
+                        total.get("cachedInputTokens", 0),
+                        self._cost_usd,
+                    )
+                    max_cost = float(getattr(self.settings, "solver_max_cost_usd", 0) or 0)
+                    if max_cost and self._cost_usd >= max_cost:
+                        self._budget_exhausted = True
+                        self._turn_done.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(f"[{self.agent_name}] Codex reader loop crashed: {exc}")
+            self._fail_pending(exc)
+            if self._turn_error is None:
+                self._turn_error = f"Codex reader error: {exc}"
+            self._turn_done.set()
 
     async def _handle_tool_call(self, request_id: int, params: dict) -> None:
         """Handle item/tool/call server request. Params are DynamicToolCallParams."""
@@ -559,7 +573,10 @@ class CodexSolver:
             return
         self.tracer.tool_call(tool_name, args, self._step_count)
 
-        coordination_tools = {"request_coordinator", "check_coordinator_request", "report_experiment", "report_candidate"}
+        coordination_tools = {
+            "request_coordinator", "check_coordinator_request", "report_experiment",
+            "report_candidate", "verify_candidate", "assign_experiment",
+        }
         with evidence_context(getattr(self.tracer, "evidence_recorder", None), tool_name, self._step_count):
             result = await self._exec_tool(tool_name, args)
         loop_status = None if tool_name in coordination_tools else self.loop_detector.observe(tool_name, args, result)
@@ -578,9 +595,9 @@ class CodexSolver:
             result_text = str(result)
             self.tracer.tool_result(tool_name, result_text, self._step_count)
 
-            if tool_name not in coordination_tools and self._step_count % 5 == 0 and self.message_bus:
+            if tool_name not in coordination_tools and self.message_bus:
                 from backend.tools.core import do_check_findings
-                findings = await do_check_findings(self.message_bus, self.model_spec)
+                findings = await do_check_findings(self.message_bus, getattr(self, "agent_id", self.model_spec))
                 if findings and "No new findings" not in findings:
                     result_text = f"{result_text}\n\n---\n{findings}"
 
@@ -640,17 +657,35 @@ class CodexSolver:
             from backend.tools.hypothesis import do_report_experiment
 
             return await do_report_experiment(
-                self.hypothesis_tracker, self.message_bus, self.model_spec, self.role,
+                self.hypothesis_tracker, self.message_bus, getattr(self, "agent_id", self.model_spec), self.role,
                 hypothesis_id=args.get("hypothesis_id", ""), claim=args.get("claim", ""),
                 test_id=args.get("test_id", ""), outcome=args.get("outcome", ""),
                 observation=args.get("observation", ""), scope=args.get("scope", ""),
                 notify_coordinator=self.notify_coordinator,
             )
+        elif name == "assign_experiment":
+            assign = getattr(self, "assign_experiment", None)
+            if assign is None:
+                return "Experiment assignment is unavailable."
+            return await assign(args.get("target_agent_id", ""), args.get("experiment", ""))
         elif name == "report_candidate":
             from backend.tools.candidate import do_report_candidate
 
             return await do_report_candidate(
                 self.report_candidate, self.notify_coordinator, args.get("flag", ""), args.get("evidence", ""),
+            )
+        elif name == "verify_candidate":
+            from backend.tools.candidate import do_verify_candidate
+
+            return await do_verify_candidate(
+                self.verify_candidate,
+                args.get("flag", ""),
+                role=args.get("role", "delivery"),
+                data_flow_path=args.get("data_flow_path", ""),
+                command=args.get("command", ""),
+                verifier_name=args.get("verifier_name", "end-to-end"),
+                kind=args.get("kind", "local"),
+                timeout_seconds=args.get("timeout_seconds", 120),
             )
         elif name == "read_file":
             return str(await do_read_file(self.sandbox, args.get("path", "")))
@@ -700,6 +735,7 @@ class CodexSolver:
                 flag,
                 bool(args.get("accepted", False)),
                 args.get("reason", ""),
+                rejection_fn=self.rejection_fn,
             )
             if is_confirmed:
                 if self._flag and self._flag.strip() != flag.strip():
@@ -737,11 +773,17 @@ class CodexSolver:
         return f"Unknown tool: {name}"
 
     async def run_until_done_or_gave_up(self) -> SolverResult:
-        if not self._proc:
+        max_cost = float(getattr(self.settings, "solver_max_cost_usd", 0) or 0)
+        if max_cost and self._cost_usd >= max_cost and not self._confirmed:
+            self._findings = "Cost budget exhausted"
+            return self._result(BUDGET_EXHAUSTED, run_steps=0, run_cost=0.0)
+        if not self._proc or getattr(self._proc, "returncode", None) is not None or not self._thread_id:
+            await self._shutdown_proc()
             await self.start()
         assert self._thread_id
-        if getattr(self, "knowledge_query_budget", None):
-            self.knowledge_query_budget.reset()
+        query_budget = getattr(self, "knowledge_query_budget", None)
+        if query_budget is not None:
+            query_budget.reset()
         self._findings = ""
         if not self._confirmed:
             self._flag = None
@@ -752,7 +794,9 @@ class CodexSolver:
             self._exp_run_command = ""
 
         t0 = time.monotonic()
-        self._attempt_step_start = self._step_count
+        steps_before = self._step_count
+        cost_before = self._cost_usd
+        self._attempt_step_start = steps_before
         if self._bump_insights:
             prompt_text = (
                 "Your previous attempt did not find the flag. "
@@ -767,10 +811,9 @@ class CodexSolver:
 
         try:
             self._turn_done.clear()
-            max_cost = float(getattr(self.settings, "solver_max_cost_usd", 0) or 0)
             if max_cost and self._cost_usd >= max_cost:
                 self._findings = "Cost budget exhausted"
-                return self._result(BUDGET_EXHAUSTED)
+                return self._result(BUDGET_EXHAUSTED, run_steps=0, run_cost=0.0)
             self._budget_exhausted = False
             self._structured_output = None
             self._turn_error = None
@@ -789,20 +832,29 @@ class CodexSolver:
 
             if self._budget_exhausted and not self._confirmed:
                 self._findings = "Cost budget exhausted"
-                return self._result(BUDGET_EXHAUSTED)
+                await self._shutdown_proc()
+                return self._result(
+                    BUDGET_EXHAUSTED,
+                    run_steps=self._step_count - steps_before,
+                    run_cost=self._cost_usd - cost_before,
+                )
 
             duration = time.monotonic() - t0
             self.tracer.event("turn_complete", duration=round(duration, 1), steps=self._step_count)
+            run_steps = self._step_count - steps_before
+            run_cost = self._cost_usd - cost_before
 
             turn_error, structured_output = self._completed_turn_state()
             if turn_error:
                 err = turn_error.lower()
                 # Context overflow is terminal — don't fallback, just error
                 if "context_length" in err or "context window" in err:
-                    return self._result(ERROR)
-                if any(k in err for k in ("quota", "rate", "capacity", "usage")):
-                    return self._result(QUOTA_ERROR)
-                return self._result(ERROR)
+                    return self._result(ERROR, run_steps=run_steps, run_cost=run_cost)
+                if is_quota_error(turn_error):
+                    return self._result(QUOTA_ERROR, run_steps=run_steps, run_cost=run_cost)
+                if _provider_unavailable(err):
+                    return self._result(PROVIDER_UNAVAILABLE, run_steps=run_steps, run_cost=run_cost)
+                return self._result(ERROR, run_steps=run_steps, run_cost=run_cost)
 
             if structured_output and structured_output.get("type") in {"flag_found", "candidate_found"}:
                 proposed_flag = str(structured_output.get("flag") or "")
@@ -844,40 +896,39 @@ class CodexSolver:
                 self._findings = str(structured_output.get("findings_summary") or "")[:2000]
 
             if self._confirmed and self._flag:
-                return self._result(FLAG_FOUND)
+                return self._result(FLAG_FOUND, run_steps=run_steps, run_cost=run_cost)
             if self._flag:
-                return self._result(CANDIDATE_FOUND)
-            return self._result(GAVE_UP)
+                return self._result(CANDIDATE_FOUND, run_steps=run_steps, run_cost=run_cost)
+            return self._result(GAVE_UP, run_steps=run_steps, run_cost=run_cost)
 
         except asyncio.CancelledError:
-            return self._result(CANCELLED)
+            return self._result(
+                CANCELLED,
+                run_steps=self._step_count - steps_before,
+                run_cost=self._cost_usd - cost_before,
+            )
         except TimeoutError:
             previous = self._findings.strip()
             self._findings = (previous[:1950] + " | Solver attempt timed out") if previous else "Solver attempt timed out"
-            if self._reader_task:
-                self._reader_task.cancel()
-                self._reader_task = None
-            if self._proc:
-                try:
-                    self._proc.terminate()
-                    await asyncio.wait_for(self._proc.wait(), timeout=5)
-                except Exception:
-                    try:
-                        self._proc.kill()
-                    except Exception:
-                        pass
-                self._proc = None
-            self._thread_id = None
-            return self._result(TIMED_OUT)
+            await self._shutdown_proc()
+            return self._result(
+                TIMED_OUT,
+                run_steps=self._step_count - steps_before,
+                run_cost=self._cost_usd - cost_before,
+            )
         except Exception as e:
             error_str = str(e)
             logger.error(f"[{self.agent_name}] Error: {e}", exc_info=True)
             previous = self._findings.strip()
             self._findings = (previous[:1950] + " | Solver error") if previous else f"Error: {e}"
             self.tracer.event("error", error=error_str)
-            if "quota" in error_str.lower() or "rate" in error_str.lower():
-                return self._result(QUOTA_ERROR)
-            return self._result(ERROR)
+            run_steps = self._step_count - steps_before
+            run_cost = self._cost_usd - cost_before
+            if is_quota_error(error_str):
+                return self._result(QUOTA_ERROR, run_steps=run_steps, run_cost=run_cost)
+            if _provider_unavailable(error_str):
+                return self._result(PROVIDER_UNAVAILABLE, run_steps=run_steps, run_cost=run_cost)
+            return self._result(ERROR, run_steps=run_steps, run_cost=run_cost)
 
     def _completed_turn_state(self) -> tuple[str | None, dict[str, Any] | None]:
         """Read state updated asynchronously by the app-server reader task."""
@@ -888,7 +939,7 @@ class CodexSolver:
         self.loop_detector.reset()
         self.tracer.event("bump", insights_chars=len(insights))
 
-    def _result(self, status: str) -> SolverResult:
+    def _result(self, status: str, run_steps: int | None = None, run_cost: float | None = None) -> SolverResult:
         if self._confirmed and self._flag:
             status = FLAG_FOUND
         self.tracer.event(
@@ -900,8 +951,9 @@ class CodexSolver:
         return SolverResult(
             flag=self._flag, status=status,
             findings_summary=self._findings[:2000],
-            step_count=self._step_count,
-            cost_usd=self._cost_usd, log_path=self.tracer.path,
+            step_count=run_steps if run_steps is not None else self._step_count,
+            cost_usd=run_cost if run_cost is not None else self._cost_usd,
+            log_path=self.tracer.path,
             evidence=self._evidence,
             role=self.role,
             total_cost_usd=self._cost_usd,
@@ -916,22 +968,7 @@ class CodexSolver:
     async def stop(self) -> None:
         self.tracer.event("stop", step_count=self._step_count)
         self.tracer.close()
-        if self._reader_task:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        if self._proc:
-            try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            self._proc = None
+        await self._shutdown_proc()
         if self.sandbox:
             await self.sandbox.stop()
 

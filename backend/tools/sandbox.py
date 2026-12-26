@@ -59,7 +59,8 @@ async def report_experiment(
     from backend.tools.hypothesis import do_report_experiment
 
     return await do_report_experiment(
-        ctx.deps.hypothesis_tracker, ctx.deps.message_bus, ctx.deps.model_spec or "solver",
+        ctx.deps.hypothesis_tracker, ctx.deps.message_bus,
+        getattr(ctx.deps, "agent_id", "") or ctx.deps.model_spec or "solver",
         ctx.deps.role, hypothesis_id=hypothesis_id, claim=claim, test_id=test_id,
         outcome=outcome, observation=observation, scope=scope,
         notify_coordinator=ctx.deps.notify_coordinator,
@@ -71,6 +72,39 @@ async def report_candidate(ctx: RunContext[SolverDeps], flag: str, evidence: str
     from backend.tools.candidate import do_report_candidate
 
     return await do_report_candidate(ctx.deps.report_candidate, ctx.deps.notify_coordinator, flag, evidence)
+
+
+async def verify_candidate(
+    ctx: RunContext[SolverDeps],
+    flag: str,
+    data_flow_path: str,
+    command: str,
+    role: str = "delivery",
+    verifier_name: str = "end-to-end",
+    kind: str = "local",
+    timeout_seconds: int = 120,
+) -> str:
+    """Run the runtime-owned end-to-end verifier and record its observed proof."""
+    from backend.tools.candidate import do_verify_candidate
+
+    return await do_verify_candidate(
+        ctx.deps.verify_candidate,
+        flag,
+        role=role,
+        data_flow_path=data_flow_path,
+        command=command,
+        verifier_name=verifier_name,
+        kind=kind,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+async def assign_experiment(ctx: RunContext[SolverDeps], target_agent_id: str, experiment: str) -> str:
+    """Send a scoped distinguishing experiment to a specific active solver."""
+    assign = getattr(ctx.deps, "assign_experiment", None)
+    if assign is None:
+        return "Experiment assignment is unavailable."
+    return await assign(target_agent_id, experiment)
 
 
 async def read_file(ctx: RunContext[SolverDeps], path: str) -> str:
@@ -93,7 +127,7 @@ async def check_findings(ctx: RunContext[SolverDeps]) -> str:
 
     Call this periodically to see if siblings have discovered useful information.
     """
-    return await do_check_findings(ctx.deps.message_bus, ctx.deps.model_spec)
+    return await do_check_findings(ctx.deps.message_bus, getattr(ctx.deps, "agent_id", "") or ctx.deps.model_spec)
 
 
 async def notify_coordinator(ctx: RunContext[SolverDeps], message: str) -> str:

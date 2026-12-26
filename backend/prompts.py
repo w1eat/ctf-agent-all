@@ -102,6 +102,7 @@ def build_prompt(
     has_analysis_tools: bool = False,
     has_ghidra: bool = False,
     has_coordinator: bool = False,
+    agent_roster: str = "",
 ) -> str:
     """Build the system prompt.
 
@@ -157,6 +158,19 @@ def build_prompt(
     ]
     if role:
         lines.append(f"**Role**    : {role}")
+    if agent_roster:
+        lines += ["", "## Solver Agents", agent_roster]
+    if role == "strategy_analysis":
+        assignment_tool = "assign_experiment" if has_named_tools else "mcp__solver_checks__assign_experiment"
+        lines += [
+            "", "## Strategy Analysis",
+            "Continuously compare the other agents' reported hypotheses and observations. Treat reports as "
+            "unverified; distinguish observations from assumptions and preserve the scope of negative tests. "
+            "Identify competing explanations and the cheapest experiment that distinguishes them. "
+            f"Use `{assignment_tool}` to give different active solver agents specific tests, expected outcomes "
+            "and evidence to report. Check new findings regularly and revise assignments as evidence changes. "
+            "Do not stop a progressing computation solely because no progress has been reported.",
+        ]
     if meta.tags:
         lines.append(f"**Tags**    : {', '.join(meta.tags)}")
     if meta.capabilities:
@@ -385,6 +399,11 @@ def build_prompt(
         ("`report_candidate`" if has_named_tools else "`mcp__solver_checks__report_candidate`") +
         "; it is reported as unverified and does not submit. Do not wait for a full writeup or another solver. "
         "Continue verification in parallel where possible. A rejected candidate refutes only the tested candidate.",
+        "   - Before treating a value as a final delivery candidate, use " +
+        ("`verify_candidate`" if has_named_tools else "`mcp__solver_checks__verify_candidate`") +
+        " with role=delivery, an observed data-flow JSON path, and the real end-to-end verifier command. "
+        "The runtime requires exit code 0 and the exact candidate in the output. Intermediate fields, format matches, "
+        "structure-only reconstructions and model agreement do not authorize a flag.",
         "   - If an attempt ends without a flag after useful analysis, return `gave_up` with a concise `findings_summary` of observed technical clues and what remains unverified. Do not invent findings.",
         "7. Do not guess. Do not ask for credentials. Cover maximum surface area.",
         "8. Once you derive a flag, save any real exploit or decoding script you used under /challenge/workspace/.",

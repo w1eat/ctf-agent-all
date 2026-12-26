@@ -1,0 +1,21 @@
+{
+  "name": "@local/ctf-agent-solver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bridges the personal Codex plugin ctf-agent-solver into DeepSeek Harness: its skill directory and its ctf-android-runtime MCP server.",
+  "type": "module",
+  "exports": {
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

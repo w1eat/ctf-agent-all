@@ -1,0 +1,41 @@
+# Bridges the personal Codex plugin "ctf-agent-solver" (v1.0.0) into this
+# Harness profile. Two rows:
+#
+# 1. ctf-agent-solver-skills — a second filesystem skill provider that scans
+#    the Codex plugin's skills root, so `ctf-agent-solver` joins the session
+#    catalog without copying the bundle. includeDefaultRoots stays false so the
+#    preset's own filesystem provider remains the only scanner of the project,
+#    custom, user, and bundled roots.
+# 2. ctf-agent-solver-mcp — the plugin's .mcp.json server, exposed as
+#    mcp__ctf-android-runtime__* tools.
+#
+# The Codex cache copy is byte-identical to the workspace source at
+# plugins/ctf-agent-solver; repoint customSkillDirs there if you prefer to read
+# the skill from the repository instead of the Codex plugin cache.
+- insert:
+    - id: ctf-agent-solver-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: ctf-codex-plugin
+        includeDefaultRoots: false
+        customSkillDirs:
+          - 'C:\Users\15528\.codex\plugins\cache\personal\ctf-agent-solver\1.0.0\skills'
+        watch: true
+    - id: ctf-agent-solver-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ctf-android-runtime
+        transport: stdio
+        command: 'E:\code\python311\Scripts\uv.exe'
+        args:
+          - run
+          - --no-sync
+          - --directory
+          - 'E:\华为杯\AGENT\ctf-agent'
+          - python
+          - -m
+          - backend.android_runtime_mcp
+          - 'E:\华为杯\AGENT\ctf-agent\solver-mcp.local.json'
+        cwd: 'E:\华为杯\AGENT\ctf-agent'
+        toolCallTimeoutMs: 600000
+        failOnStartupError: true

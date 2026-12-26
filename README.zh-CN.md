@@ -384,7 +384,7 @@ uv run ctf-solve --platform local `
   --max-challenges 1 --no-submit
 ```
 
-模型可承担 `recon`、`static_analysis`、`dynamic_exploit`、`alternative_path` 或 `verifier` 角色。角色、进度和发现会通过状态与消息通道供 Coordinator 跟踪；多个模型也会增加对应的认证和容器资源需求。
+模型可承担 `recon`、`primary_analysis`、`static_analysis`、`dynamic_exploit`、`alternative_path`、`strategy_analysis` 或 `verifier` 角色。同一模型可以重复配置，状态中的 agent ID 用于区分各实例；只有一个实例的模型仍可使用原模型规格作为 ID。三个或更多 Solver 时，其中一个负责比较假设并分派区分实验；等待新证据时会释放沙箱，并在新的分析回合中接收近期证据。各角色仍受尝试次数和模型预算限制。
 
 ### 运行中发送人工提示
 
@@ -398,12 +398,17 @@ uv run ctf-msg --port 9400 "优先分析附件的输入校验，并检查现有�
 
 ### 假设与脚本检查
 
-- Solver 可用 `report_experiment` 记录关键假设、实验范围和观察。明确的矛盾、候选被拒、同一假设连续三次不同实验没有新证据，或已登记假设在设定时间内没有报告新进展时，会安排后台复盘；这些是求解器报告，不会被自动认定为事实。正常推进的长计算不会因计时被中断。定时检查只覆盖已报告的假设。
+- Solver 可用 `report_experiment` 记录关键假设、实验范围和观察。明确的矛盾、候选被拒、同一假设连续三次不同实验没有新证据，或已登记假设在设定时间内没有报告新进展时，会安排后台复盘；这些是求解器报告，不会被自动认定为事实。正常推进的长计算不会因计时被中断。未登记假设时，定时器会请求更新，并不将缺少报告等同于停滞。
+- 策略代理通过 `assign_experiment` 向指定 agent 排队分派实验，接收方在下一次工具结果或检查共享发现时收到；分派本身不是实验完成或验证通过的证明。
 - `bash_checked` 先运行短自检，仅在退出码为 0 时运行依赖该检查的命令。两阶段使用同一沙箱但不同 Shell，不继承变量或工作目录；自检通过只证明它覆盖到的性质。Claude 后端的工具名带 `mcp__solver_checks__` 前缀。
 - Solver 可用 `report_candidate` 在本轮结束前立即上报候选及证据摘要。单题命令行和 Coordinator 会显示未验证状态，后续验证与题解不阻塞首次上报；该工具不会提交 Flag。
+- `verify_candidate` 由运行时执行最终验证命令并记录实际退出码、精确候选匹配、输出摘要和数据来源 JSON。只有角色为 `delivery`、全部输入为 `observed`、命令退出 0 且输出包含精确候选时，候选才可提升为 `locally_verified`；`candidate_found` 本身仍不能作为最终成功结果。
 - 不同模型来源并不自动证明证据独立。候选登记会保留各来源证据，模型提出相同值不会自动升级为独立验证。候选发现、协调器转发、命令行输出和平台确认时间分别记录；协调器收到消息不代表用户已经看到。
+- `502/503/504 Service Unavailable`、连接失败和模型通道不可用被归类为零工作量的 `provider_unavailable`，不消耗题目 attempt，并优先进入已有模型 fallback 路径，而不是当成一次真实解题失败。
 
 独立的 Codex `CTF Agent Solver` 插件不经过上述项目内工具注册；插件使用相同项目的 `uv run --no-sync python -m tools.ctf_experiment` 将关键实验写入各自工作区，并依据返回的复盘提示继续调查。该 CLI 本身不会自动计时或推送子代理结果，插件协调者仍须检查消息并按技能规则发起复盘。
+
+插件可维护源码位于 `plugins/ctf-agent-solver/`。复杂单题在有六个子代理名额时，使用策略、主攻、两个专项、独立探索和机动复核六条路线；主攻与其他路线在各自输入就绪后立即开始。策略提出可验收的短实验，协调者通过原生消息派工，再由插件的 `scripts/race_tasks.py` 批量记录任务 ID、接收状态和结果引用。`scripts/race_status.py` 同时汇总任务与实验；检查时间到期只提示核查，不会取消计算或释放资源。`scripts/candidate_gate.py` 将中间字段、结构值、最终交付值及运行时验证证明分开记录，未通过 `assess` 的值不能作为最终 Flag。详见插件的 `references/dispatch.md`。在仓库根目录执行 `uv run --no-sync python -B -m unittest discover -s plugins/ctf-agent-solver/skills/ctf-agent-solver/tests -v` 可验证插件辅助脚本。
 
 ## 候选验证与平台提交
 
@@ -608,8 +613,12 @@ uv run ctf-writeup backfill --run-id YOUR_RUN_ID --upgrade-format --challenge yo
 | `COORDINATOR_DECISION_TIMEOUT_SECONDS` | `180` | Coordinator 回合超时，设为 `0` 可关闭 |
 | `PREPARATION_CONCURRENCY` | `4` | 未通过 CLI 覆盖时的资源准备并发 |
 | `CONTAINER_MEMORY_LIMIT` | `16g` | 每个 Solver 容器的内存限制 |
+| `MAX_RUNNING_CONTAINERS` | `0` | 本项目进程运行中容器的上限；`0` 按最大题目数和 Solver 数推导，验证与复盘容器也计入 |
+| `CANDIDATE_VERIFICATION_TIMEOUT_SECONDS` | `120` | 候选验证的启动和运行总时限，超时后保留未验证候选 |
 
 多模型会产生额外容器、模型请求和验证会话。`--max-challenges` 默认是 10，初次运行建议显式使用 1；先确认单题流程，再按机器资源和模型预算增加并发。成本统计依赖后端返回或估算的用量，应同时关注供应商的实际计费。
+
+容器上限按进程计算，不汇总其他项目进程或插件助手的容器；`CONTAINER_MEMORY_LIMIT` 是每容器上限，并非宿主机总内存预算。项目容器标记独立进程所有者，启动清理只删除能通过本机租约确认所有者已退出的容器；旧版或无法确认所有者的容器会保留。
 
 ### 常用 CLI 参数
 

@@ -75,3 +75,39 @@ def test_conflicting_verdict_prevents_quorum_until_resolved():
     registry.verify("FLAG{x}", "model-c", accepted=None, evidence=("rejection was inconclusive",))
     assert registry.verified("FLAG{x}") is record
     assert not record.disputed
+
+
+def test_runtime_local_proof_requires_delivery_role_and_observed_dataflow():
+    registry = CandidateRegistry(quorum=2)
+    registry.propose("FLAG{x}", "model-a", role="delivery", data_flow_complete=True)
+    registry.record_proof(
+        "FLAG{x}", kind="local", verifier="end-to-end", accepted=True,
+        command="python verify.py", command_digest="a", exit_code=0,
+        output_sha256="b", data_flow_complete=True,
+    )
+    assert registry.verified("FLAG{x}") is not None
+    assert registry.records["FLAG{x}"].verification_level == "locally_verified"
+
+    registry.propose("FLAG{intermediate}", "model-a", role="intermediate")
+    registry.record_proof(
+        "FLAG{intermediate}", kind="local", verifier="end-to-end", accepted=True,
+        command="python verify.py", command_digest="c", exit_code=0,
+        output_sha256="d", data_flow_complete=True,
+    )
+    assert registry.verified("FLAG{intermediate}") is None
+
+
+def test_two_independent_commands_are_required_for_independent_level():
+    registry = CandidateRegistry(quorum=2)
+    registry.propose("FLAG{x}", "model-a", role="delivery", data_flow_complete=True)
+    for command_digest in ("same", "same"):
+        registry.record_proof(
+            "FLAG{x}", kind="independent", verifier=f"checker-{command_digest}",
+            accepted=True, data_flow_complete=True, command_digest=command_digest,
+        )
+    assert registry.records["FLAG{x}"].verification_level == "locally_verified"
+    registry.record_proof(
+        "FLAG{x}", kind="independent", verifier="checker-2", accepted=True,
+        data_flow_complete=True, command_digest="different",
+    )
+    assert registry.records["FLAG{x}"].verification_level == "independently_verified"

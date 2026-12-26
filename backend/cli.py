@@ -39,7 +39,7 @@ def _setup_logging(verbose: bool = False) -> None:
 @click.option("--browser-profile", default=None, help="Persistent Playwright browser profile directory")
 @click.option("--ctfd-url", default=None, help="CTFd URL (overrides .env)")
 @click.option("--ctfd-token", default=None, help="CTFd API token (overrides .env)")
-@click.option("--image", default="ctf-sandbox", help="Docker sandbox image name")
+@click.option("--image", default=None, help="Docker sandbox image name (overrides .env)")
 @click.option("--models", multiple=True, help="Model specs (default: all configured)")
 @click.option("--challenge", default=None, help="Solve a single challenge directory")
 @click.option("--challenges-dir", default="challenges", help="Directory for challenge files")
@@ -47,7 +47,7 @@ def _setup_logging(verbose: bool = False) -> None:
     "--solver-mcp-config",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
-    help="JSON config enabling IDA, JADX, and Kali MCP tools for every Solver.",
+    help="JSON config enabling IDA, JADX, Kali, REA, and Android runtime MCP tools for every Solver.",
 )
 @click.option(
     "--challenge-type",
@@ -57,20 +57,20 @@ def _setup_logging(verbose: bool = False) -> None:
 )
 @click.option("--no-submit", is_flag=True, help="Disable project submission tools")
 @click.option("--submit", is_flag=True, help="Allow flag submission (disabled by default)")
-@click.option("--login", is_flag=True, help="Open headed browser and wait for one manual platform login")
+@click.option("--login/--no-login", default=None, help="Open headed browser and wait for one manual platform login (overrides .env)")
 @click.option("--coordinator-model", default=None, help="Model for coordinator (default: claude-opus-4-6)")
 @click.option("--writeup-model", default=None, help="Override the model used for Chinese writeups")
 @click.option("--coordinator", default="claude", type=click.Choice(["claude", "codex"]), help="Coordinator backend")
 @click.option(
     "--coordinator-full-access/--no-coordinator-full-access",
-    default=False,
-    help="Give the Coordinator unrestricted native agent tools and host execution access.",
+    default=None,
+    help="Give the Coordinator unrestricted native agent tools and host execution access (overrides .env).",
 )
 @click.option(
     "--max-challenges",
-    default=10,
+    default=None,
     type=click.IntRange(min=1),
-    help="Max challenges solved concurrently",
+    help="Max challenges solved concurrently (overrides .env)",
 )
 @click.option(
     "--max-preparations",
@@ -87,7 +87,7 @@ def main(
     browser_profile: str | None,
     ctfd_url: str | None,
     ctfd_token: str | None,
-    image: str,
+    image: str | None,
     models: tuple[str, ...],
     challenge: str | None,
     challenges_dir: str,
@@ -95,12 +95,12 @@ def main(
     challenge_types: tuple[str, ...],
     no_submit: bool,
     submit: bool,
-    login: bool,
+    login: bool | None,
     coordinator_model: str | None,
     writeup_model: str | None,
     coordinator: str,
-    coordinator_full_access: bool,
-    max_challenges: int,
+    coordinator_full_access: bool | None,
+    max_challenges: int | None,
     max_preparations: int | None,
     msg_port: int,
     resume_run: str | None,
@@ -112,7 +112,9 @@ def main(
     """
     _setup_logging(verbose)
 
-    settings = Settings(sandbox_image=image)
+    settings = Settings()
+    if image is not None:
+        settings.sandbox_image = image
     settings.challenge_run_id = resume_run or uuid.uuid4().hex
     if not resume_run:
         from backend.local_knowledge import pin_local_snapshot
@@ -150,12 +152,18 @@ def main(
         settings.ctfd_url = ctfd_url
     if ctfd_token:
         settings.ctfd_token = ctfd_token
-    settings.max_concurrent_challenges = max_challenges
+    if max_challenges is not None:
+        settings.max_concurrent_challenges = max_challenges
     if max_preparations is not None:
         settings.preparation_concurrency = max_preparations
-    settings.challenge_types = sorted(normalize_challenge_types(challenge_types))
-    settings.platform_login = login
-    settings.coordinator_full_access = coordinator_full_access
+    if challenge_types:
+        settings.challenge_types = sorted(normalize_challenge_types(challenge_types))
+    elif settings.challenge_types:
+        settings.challenge_types = sorted(normalize_challenge_types(settings.challenge_types))
+    if login is not None:
+        settings.platform_login = login
+    if coordinator_full_access is not None:
+        settings.coordinator_full_access = coordinator_full_access
     if writeup_model:
         settings.writeup_model_spec = writeup_model
     no_submit = no_submit or not submit
@@ -169,7 +177,9 @@ def main(
     if models:
         model_specs = list(models)
     elif settings.model_name:
-        model_specs = [f"openai/{settings.model_name}"]
+        known_providers = ("openai/", "deepseek/", "google/", "anthropic/", "bedrock/", "azure/", "codex/", "claude-sdk/", "zen/")
+        spec = settings.model_name if settings.model_name.startswith(known_providers) else f"openai/{settings.model_name}"
+        model_specs = [spec]
     else:
         model_specs = list(DEFAULT_MODELS)
 
@@ -177,7 +187,7 @@ def main(
         settings.challenge_run_id, settings.run_log_stamp
     )
     with log_context:
-        console.print("[bold]CTF Agent v2[/bold]")
+        console.print("[bold]CTF Agent v3[/bold]")
         console.print(f"  Platform: {settings.platform} ({settings.platform_url or settings.ctfd_url})")
         console.print(f"  Models: {', '.join(model_specs)}")
         console.print(
@@ -193,7 +203,7 @@ def main(
             console.print(
                 f"  Terminal log: logs/run-{safe_log_id}-{settings.run_log_stamp}.log"
             )
-        console.print(f"  Max challenges: {max_challenges}")
+        console.print(f"  Max challenges: {settings.max_concurrent_challenges}")
         console.print(f"  Max preparations: {settings.preparation_concurrency}")
         submission_mode = "dry run" if no_submit else "enabled"
         console.print(f"  Submission mode: {submission_mode}")
@@ -203,13 +213,13 @@ def main(
         console.print()
 
         if challenge:
-            asyncio.run(_run_single(settings, challenge, model_specs, no_submit, max_challenges))
+            asyncio.run(_run_single(settings, challenge, model_specs, no_submit, settings.max_concurrent_challenges))
         else:
             from backend.platforms.browser_mcp import BrowserProfileInUseError
 
             try:
                 asyncio.run(_run_coordinator(settings, model_specs, challenges_dir, no_submit,
-                                             coordinator_model, coordinator, max_challenges, msg_port))
+                                             coordinator_model, coordinator, settings.max_concurrent_challenges, msg_port))
             except BrowserProfileInUseError as exc:
                 console.print(f"[red]{exc}[/red]")
                 sys.exit(1)
@@ -235,7 +245,7 @@ async def _run_single(
     from backend.sandbox import cleanup_orphan_containers, configure_semaphore
     from backend.solver_mcp import SolverMcpGateway
 
-    max_containers = max_challenges * len(model_specs)
+    max_containers = getattr(settings, "max_running_containers", 0) or max_challenges * len(model_specs)
     configure_semaphore(max_containers)
     await cleanup_orphan_containers()
 
@@ -280,7 +290,22 @@ async def _run_single(
             evidence = getattr(record, "evidence", []) if record else []
             detail = f" | evidence: {evidence[0][:500]}" if evidence else ""
             confirmed = getattr(swarm, "confirmed_flag", None) == flag
-            label = "FLAG FOUND (platform confirmed)" if confirmed else "FLAG CANDIDATE (unverified)"
+            role = getattr(record, "role", "intermediate") if record else "intermediate"
+            verification_level = (
+                getattr(record, "verification_level", "unverified") if record else "unverified"
+            )
+            if confirmed:
+                label = "FLAG FOUND (platform confirmed)"
+            elif verification_level == "independently_verified":
+                label = "FLAG INDEPENDENTLY VERIFIED"
+            elif verification_level == "locally_verified":
+                label = "FLAG LOCALLY VERIFIED (platform not confirmed)"
+            elif role == "intermediate":
+                label = "INTERMEDIATE FIELD (not a final flag)"
+            elif role == "structural":
+                label = "STRUCTURAL VALUE (not a final flag)"
+            else:
+                label = "FLAG CANDIDATE (unverified)"
             console.print(f"{label}: {flag} [source: {source}]{detail}", markup=False)
 
         swarm = ChallengeSwarm(
@@ -301,17 +326,37 @@ async def _run_single(
         )
         result = await swarm.run()
         if result and result.flag and result.status in (CANDIDATE_FOUND, FLAG_FOUND, VERIFIED):
+            from backend.candidate_registry import normalize_flag
+
             source = "candidate_found"
-            if result.status == VERIFIED and len(result.verified_by) >= settings.flag_verification_quorum:
+            record = swarm.candidate_registry.records.get(normalize_flag(result.flag))
+            verification_level = getattr(record, "verification_level", "unverified") if record else "unverified"
+            non_local_verifiers = [s for s in result.verified_by if not str(s).startswith("local:")]
+            if result.status == VERIFIED and verification_level == "platform_confirmed":
+                source = "platform_confirmed"
+            elif result.status == VERIFIED and (
+                verification_level == "independently_verified"
+                or len(non_local_verifiers) >= settings.flag_verification_quorum
+            ):
                 source = "independent_quorum"
+            elif result.status == VERIFIED and verification_level == "locally_verified":
+                source = "locally_verified"
             elif result.status == FLAG_FOUND and not no_submit:
                 try:
                     if meta.name in await platform.get_solve_status():
                         source = "platform_confirmed"
                 except Exception:
                     logging.exception("Could not check platform confirmation for %s", meta.name)
-            label = "FLAG FOUND" if source != "candidate_found" else "FLAG CANDIDATE (unverified)"
-            console.print(f"\n[bold green]{label}:[/bold green] {result.flag}")
+            if source == "candidate_found":
+                label = "UNRESOLVED — unverified candidate"
+                color = "yellow"
+            elif source == "locally_verified":
+                label = "FLAG LOCALLY VERIFIED (platform not confirmed)"
+                color = "green"
+            else:
+                label = "FLAG FOUND"
+                color = "green"
+            console.print(f"\n[bold {color}]{label}:[/bold {color}] {result.flag}")
             try:
                 await manager.record_and_schedule(
                     challenge_path, meta, result.flag, source,
@@ -358,7 +403,7 @@ async def _run_coordinator(
     """Run the full coordinator (continuous until Ctrl+C)."""
     from backend.sandbox import cleanup_orphan_containers, configure_semaphore
 
-    max_containers = max_challenges * len(model_specs)
+    max_containers = getattr(settings, "max_running_containers", 0) or max_challenges * len(model_specs)
     configure_semaphore(max_containers)
     await cleanup_orphan_containers()
     console.print(f"[bold]Starting coordinator ({coordinator_backend}, Ctrl+C to stop)...[/bold]\n")

@@ -5,8 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import os
+import re
+import socket
 import tarfile
 import tempfile
+import threading
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,10 +23,77 @@ import yaml
 logger = logging.getLogger(__name__)
 
 CONTAINER_LABEL = "ctf-agent"
+OWNER_LABEL = "io.ctf-agent.project.owner"
+OWNER_HOST_LABEL = "io.ctf-agent.project.owner-host"
+RUN_LABEL = "io.ctf-agent.project.run"
+_OWNER_DIR = Path(tempfile.gettempdir()) / "ctf-agent-container-owners"
+_OWNER_HOST = socket.gethostname()
+_owner_guard = threading.Lock()
+_owner_id = ""
+_owner_pid = 0
+_owner_file = None
 
-# Concurrency control
+
+def _lock_owner_file(handle) -> None:
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _ensure_owner() -> str:
+    """Hold a process-specific OS lock until this process exits."""
+    global _owner_file, _owner_id, _owner_pid
+    with _owner_guard:
+        if _owner_file is not None and _owner_pid == os.getpid():
+            return _owner_id
+        if _owner_file is not None:
+            _owner_file.close()
+        _OWNER_DIR.mkdir(parents=True, exist_ok=True)
+        owner = uuid.uuid4().hex
+        fd = os.open(_OWNER_DIR / f"{owner}.lock", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        handle = os.fdopen(fd, "r+b", buffering=0)
+        try:
+            handle.write(b"1")
+            _lock_owner_file(handle)
+        except BaseException:
+            handle.close()
+            raise
+        _owner_id, _owner_pid, _owner_file = owner, os.getpid(), handle
+        return owner
+
+
+@contextmanager
+def _stale_owner_lock(owner: str):
+    """Lock an existing owner lease, or yield None if its owner may be alive."""
+    if not re.fullmatch(r"[0-9a-f]{32}", owner) or owner == _owner_id:
+        yield None
+        return
+    try:
+        handle = (_OWNER_DIR / f"{owner}.lock").open("r+b", buffering=0)
+        try:
+            _lock_owner_file(handle)
+        except OSError:
+            handle.close()
+            yield None
+            return
+    except OSError:
+        yield None
+        return
+    try:
+        yield handle
+    finally:
+        handle.close()
+
+# Per-process concurrency control for the full container lifetime.
 _start_semaphore: asyncio.Semaphore | None = None
 _active_count: int = 0
+_capacity_in_use: int = 0
 _count_lock = asyncio.Lock()
 
 _WARN_THRESHOLDS = {100, 200, 500}
@@ -31,8 +104,12 @@ class ChallengeNotReadyError(RuntimeError):
 
 
 def configure_semaphore(max_concurrent: int = 50) -> None:
-    """Set the max concurrent container starts. Call once at startup."""
+    """Limit containers owned by this process. Call before starting sandboxes."""
     global _start_semaphore
+    if max_concurrent < 1:
+        raise ValueError("max_concurrent must be positive")
+    if _capacity_in_use:
+        raise RuntimeError("cannot reconfigure container capacity while sandboxes are active")
     _start_semaphore = asyncio.Semaphore(max_concurrent)
 
 
@@ -51,7 +128,7 @@ async def _track_stop() -> None:
 
 
 async def cleanup_orphan_containers() -> None:
-    """Kill any leftover ctf-agent containers from a previous run."""
+    """Remove only project containers whose local owner lease is unlocked."""
     try:
         docker = aiodocker.Docker()
         try:
@@ -59,13 +136,22 @@ async def cleanup_orphan_containers() -> None:
                 all=True,
                 filters={"label": [CONTAINER_LABEL]},
             )
+            removed = 0
             for c in containers:
                 try:
-                    await c.delete(force=True)
+                    info = await c.show()
+                    labels = info.get("Config", {}).get("Labels") or {}
+                    if labels.get(OWNER_HOST_LABEL) != _OWNER_HOST:
+                        continue
+                    with _stale_owner_lock(str(labels.get(OWNER_LABEL, ""))) as lease:
+                        if lease is None:
+                            continue
+                        await c.delete(force=True)
+                        removed += 1
                 except Exception:
-                    pass
-            if containers:
-                logger.info("Cleaned up %d orphan container(s)", len(containers))
+                    logger.warning("Could not inspect or remove an orphan container", exc_info=True)
+            if removed:
+                logger.info("Cleaned up %d orphan container(s)", removed)
         finally:
             await docker.close()
     except Exception as e:
@@ -87,11 +173,15 @@ class DockerSandbox:
     challenge_dir: str
     memory_limit: str = "16g"
     workspace_dir: str = ""
+    run_id: str = ""
+    allow_loop_mount: bool = False
     _container: Any = field(default=None, repr=False)
     _docker: Any = field(default=None, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _empty_distfiles_dir: str = field(default="", repr=False)
     _tracked: bool = field(default=False, repr=False)
+    _capacity: asyncio.Semaphore | None = field(default=None, repr=False)
+    _starting: bool = field(default=False, repr=False)
 
     @property
     def container_id(self) -> str:
@@ -102,26 +192,49 @@ class DockerSandbox:
 
     def _parse_memory_limit(self) -> int:
         s = self.memory_limit.strip().lower()
+        units = (
+            ("gb", 1024 * 1024 * 1024),
+            ("g", 1024 * 1024 * 1024),
+            ("mb", 1024 * 1024),
+            ("m", 1024 * 1024),
+            ("kb", 1024),
+            ("k", 1024),
+            ("b", 1),
+        )
         try:
-            if s.endswith("g"):
-                return int(s[:-1]) * 1024 * 1024 * 1024
-            if s.endswith("m"):
-                return int(s[:-1]) * 1024 * 1024
-            return int(s)
+            multiplier = 1
+            num_str = s
+            for suffix, factor in units:
+                if s.endswith(suffix):
+                    multiplier = factor
+                    num_str = s[: -len(suffix)].strip()
+                    break
+            value = int(float(num_str) * multiplier)
+            if value <= 0:
+                raise ValueError("memory limit must be positive")
+            return value
         except (ValueError, IndexError):
             logger.warning("Invalid memory_limit %r, defaulting to 4GB", self.memory_limit)
             return 4 * 1024 * 1024 * 1024
 
     async def start(self) -> None:
-        if self._container or self._docker:
+        global _start_semaphore, _capacity_in_use
+        if self._container or self._docker or self._capacity or self._starting:
             raise RuntimeError("Sandbox already started")
-        sem = _start_semaphore or asyncio.Semaphore(50)
-        async with sem:
-            try:
-                await self._start_container()
-            except BaseException:
-                await self.stop()
-                raise
+        self._starting = True
+        try:
+            if _start_semaphore is None:
+                _start_semaphore = asyncio.Semaphore(50)
+            sem = _start_semaphore
+            await sem.acquire()
+            self._capacity = sem
+            _capacity_in_use += 1
+            await self._start_container()
+        except BaseException:
+            await self.stop()
+            raise
+        finally:
+            self._starting = False
 
     async def _start_container(self) -> None:
         self._docker = aiodocker.Docker()
@@ -176,21 +289,39 @@ class DockerSandbox:
                 "Target": "/challenge/metadata.yml", "ReadOnly": True,
             })
 
+        memory_bytes = self._parse_memory_limit()
+        host_config: dict[str, Any] = {
+            "Mounts": mounts,
+            "ExtraHosts": ["host.docker.internal:host-gateway"],
+            "CapAdd": ["SYS_PTRACE"],
+            "Memory": memory_bytes,
+            "MemorySwap": memory_bytes,
+            "PidsLimit": 512,
+            "NanoCpus": int(2 * 1e9),
+        }
+        if self.allow_loop_mount:
+            host_config["CapAdd"] = ["SYS_ADMIN", "SYS_PTRACE"]
+            host_config["SecurityOpt"] = ["seccomp=unconfined"]
+            host_config["Devices"] = [
+                {
+                    "PathOnHost": "/dev/loop-control",
+                    "PathInContainer": "/dev/loop-control",
+                    "CgroupPermissions": "rwm",
+                }
+            ]
+
         config = {
             "Image": self.image,
             "Cmd": ["sleep", "infinity"],
             "WorkingDir": "/challenge",
             "Tty": False,
-            "Labels": {CONTAINER_LABEL: "true"},
-            "HostConfig": {
-                "Mounts": mounts,
-                "ExtraHosts": ["host.docker.internal:host-gateway"],
-                "CapAdd": ["SYS_ADMIN", "SYS_PTRACE"],
-                "SecurityOpt": ["seccomp=unconfined"],
-                "Devices": [{"PathOnHost": "/dev/loop-control", "PathInContainer": "/dev/loop-control", "CgroupPermissions": "rwm"}],
-                "Memory": self._parse_memory_limit(),
-                "NanoCpus": int(2 * 1e9),
+            "Labels": {
+                CONTAINER_LABEL: "true",
+                OWNER_LABEL: _ensure_owner(),
+                OWNER_HOST_LABEL: _OWNER_HOST,
+                RUN_LABEL: self.run_id or _owner_id,
             },
+            "HostConfig": host_config,
         }
 
         self._container = await self._docker.containers.create(config)
@@ -205,15 +336,19 @@ class DockerSandbox:
     async def exec(self, command: str, timeout_s: int = 300) -> ExecResult:
         if not self._container:
             raise RuntimeError("Sandbox not started")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise ValueError("timeout_s must be a positive number")
+        bounded_timeout = max(1, min(int(timeout_s), 3600))
 
         async with self._lock:
             try:
-                return await self._exec_inner(command, timeout_s)
+                return await self._exec_inner(command, bounded_timeout)
             except aiodocker.exceptions.DockerError as e:
                 # Container was deleted (e.g., sibling solver found the flag)
                 return ExecResult(exit_code=-1, stdout="", stderr=f"Container gone: {e}")
 
     async def _exec_inner(self, command: str, timeout_s: int) -> ExecResult:
+        max_stream_bytes = 8 * 1024 * 1024
         # Wrap command with `timeout` so the container kills the process on expiry.
         # --signal=KILL ensures hard kill; --kill-after=5 is a safety net.
         exec_instance = await self._container.exec(
@@ -229,28 +364,62 @@ class DockerSandbox:
         stream = exec_instance.start(detach=False)
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
+        stdout_bytes = 0
+        stderr_bytes = 0
+        stdout_truncated = False
+        stderr_truncated = False
 
         async def _collect() -> None:
+            nonlocal stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated
             while True:
                 msg = await stream.read_out()
                 if msg is None:
                     break
+                data = msg.data
                 if msg.stream == 1:
-                    stdout_chunks.append(msg.data)
+                    remaining = max_stream_bytes - stdout_bytes
+                    if remaining > 0:
+                        chunk = data[:remaining]
+                        stdout_chunks.append(chunk)
+                        stdout_bytes += len(chunk)
+                    if len(data) > remaining:
+                        stdout_truncated = True
                 else:
-                    stderr_chunks.append(msg.data)
+                    remaining = max_stream_bytes - stderr_bytes
+                    if remaining > 0:
+                        chunk = data[:remaining]
+                        stderr_chunks.append(chunk)
+                        stderr_bytes += len(chunk)
+                    if len(data) > remaining:
+                        stderr_truncated = True
 
+        timed_out = False
         try:
             # Give extra margin beyond the container-side timeout
             await asyncio.wait_for(_collect(), timeout=timeout_s + 30)
         except TimeoutError:
-            try:
-                await stream.close()
-            except Exception:
-                pass
+            timed_out = True
+        finally:
+            current_task = asyncio.current_task()
+            if timed_out or (current_task is not None and current_task.cancelling()):
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    try:
+                        await close_fn()
+                    except Exception:
+                        pass
+
+        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+        if stdout_truncated:
+            stdout_text += "\n... [stdout truncated at 8 MiB buffer limit]"
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if stderr_truncated:
+            stderr_text += "\n... [stderr truncated at 8 MiB buffer limit]"
+
+        if timed_out:
             return ExecResult(
                 exit_code=-1,
-                stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+                stdout=stdout_text,
                 stderr="Command timed out",
             )
 
@@ -259,11 +428,11 @@ class DockerSandbox:
 
         return ExecResult(
             exit_code=exit_code,
-            stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
-            stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+            stdout=stdout_text,
+            stderr=stderr_text,
         )
 
-    async def read_file(self, path: str) -> str | bytes:
+    async def read_file(self, path: str, *, max_bytes: int = 64 * 1024 * 1024) -> str | bytes:
         """Read a file from the container. Returns str for text, bytes for binary."""
         if not self._container:
             raise RuntimeError("Sandbox not started")
@@ -278,11 +447,18 @@ class DockerSandbox:
 
         # aiodocker 0.26.0 returns tarfile.TarFile directly
         with tar:
-            for member in tar:
+            members = list(tar)
+            if members and members[0].isdir():
+                raise IsADirectoryError(f"{path} is a directory")
+            for member in members:
                 if member.isfile():
+                    if member.size > max_bytes:
+                        raise ValueError(f"File {path} exceeds maximum read limit ({max_bytes} bytes)")
                     f = tar.extractfile(member)
                     if f:
-                        data = f.read()
+                        data = f.read(max_bytes + 1)
+                        if len(data) > max_bytes:
+                            raise ValueError(f"File {path} exceeds maximum read limit ({max_bytes} bytes)")
                         try:
                             return data.decode("utf-8")
                         except UnicodeDecodeError:
@@ -301,19 +477,24 @@ class DockerSandbox:
         if not self._container:
             raise RuntimeError("Sandbox not started")
 
+        target = PurePosixPath(path)
+        if not target.name or target.name in {".", ".."}:
+            raise ValueError(f"Invalid container file path: {path!r}")
+        parent = str(target.parent) if target.is_absolute() else "/challenge/workspace"
+
         if isinstance(content, str):
             content = content.encode("utf-8")
 
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name=PurePosixPath(path).name)
+            info = tarfile.TarInfo(name=target.name)
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
         buf.seek(0)
 
         try:
             await asyncio.wait_for(
-                self._container.put_archive(str(PurePosixPath(path).parent), buf.getvalue()),
+                self._container.put_archive(parent, buf.getvalue()),
                 timeout=30,
             )
         except TimeoutError as e:
@@ -326,35 +507,47 @@ class DockerSandbox:
         Path(host_path).write_bytes(data)
 
     async def stop(self) -> None:
+        global _capacity_in_use
         if self._container:
             try:
                 await self._container.delete(force=True)
+            except aiodocker.exceptions.DockerError as exc:
+                if exc.status != 404:
+                    logger.warning("Could not remove sandbox container: %s", exc)
+                    return
             except Exception:
-                pass
+                logger.warning("Could not remove sandbox container", exc_info=True)
+                return
             self._container = None
             if self._tracked:
                 await _track_stop()
                 self._tracked = False
 
-        if self._docker:
-            try:
-                await self._docker.close()
-            except Exception:
-                pass
-            self._docker = None
+        try:
+            if self._capacity is not None:
+                self._capacity.release()
+                self._capacity = None
+                _capacity_in_use -= 1
+        finally:
+            if self._docker:
+                try:
+                    await self._docker.close()
+                except Exception:
+                    pass
+                self._docker = None
 
-        if self.workspace_dir:
-            import shutil
-            try:
-                shutil.rmtree(self.workspace_dir, ignore_errors=True)
-            except Exception:
-                pass
-            self.workspace_dir = ""
-        if self._empty_distfiles_dir:
-            import shutil
-            try:
-                shutil.rmtree(self._empty_distfiles_dir, ignore_errors=True)
-            except Exception:
-                pass
-            self._empty_distfiles_dir = ""
+            if self.workspace_dir:
+                import shutil
+                try:
+                    shutil.rmtree(self.workspace_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                self.workspace_dir = ""
+            if self._empty_distfiles_dir:
+                import shutil
+                try:
+                    shutil.rmtree(self._empty_distfiles_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                self._empty_distfiles_dir = ""
         logger.info("Sandbox stopped")

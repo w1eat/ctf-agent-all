@@ -187,6 +187,8 @@ class LocalKnowledge(ExternalKnowledge):
 
     def _verification_status(self, document_id: str) -> str:
         """Read reviewed status from the hashed source copy in this snapshot."""
+        if self.snapshot is None:
+            return "unknown"
         with closing(_connect_readonly(self.snapshot / "index.sqlite3")) as db:
             doc = self._document(db, document_id)
             raw = (self.snapshot / "source" / doc["path"]).read_bytes()
@@ -289,14 +291,22 @@ def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_
                   index_root: str | Path = LOCAL_KNOWLEDGE_INDEX_DIR) -> dict:
     inbox = Path(inbox_dir).resolve()
     candidate = Path(draft)
-    raw_path = candidate if candidate.is_absolute() else inbox / candidate
+    if candidate.is_absolute():
+        raw_path = candidate
+    else:
+        cwd_candidate = (Path.cwd() / candidate).resolve()
+        try:
+            cwd_candidate.relative_to(inbox)
+            raw_path = Path.cwd() / candidate
+        except ValueError:
+            raw_path = inbox / candidate
     path = raw_path.resolve()
     try:
         rel = path.relative_to(inbox)
-        raw_rel = raw_path.relative_to(inbox)
+        raw_rel = raw_path.resolve(strict=False).relative_to(inbox) if raw_path.is_absolute() else raw_path.relative_to(inbox)
     except ValueError as exc:
         raise ValueError("Draft must be inside knowledge/inbox") from exc
-    if any(inbox.joinpath(*raw_rel.parts[:index]).is_symlink()
+    if any(_is_link(inbox.joinpath(*raw_rel.parts[:index]))
            for index in range(1, len(raw_rel.parts) + 1)) or (
         path.suffix.lower() != ".md" or not path.is_file()
     ):
@@ -325,6 +335,11 @@ def approve_draft(draft: str | Path, *, inbox_dir: str | Path = KNOWLEDGE_INBOX_
         if destination.exists() or _is_link(destination):
             raise ValueError(f"Curated document already exists: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        path.rename(destination)
-        manifest = LocalKnowledge._index_locked(source, index_root)
+        shutil.copy2(path, destination)
+        try:
+            manifest = LocalKnowledge._index_locked(source, index_root)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+        path.unlink(missing_ok=True)
     return {"path": destination.as_posix(), "snapshot_id": manifest["snapshot_id"]}

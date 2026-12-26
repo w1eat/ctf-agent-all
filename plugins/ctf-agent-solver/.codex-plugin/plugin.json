@@ -1,0 +1,35 @@
+{
+  "name": "ctf-agent-solver",
+  "version": "1.0.0",
+  "description": "Coordinate Codex subagents to solve CTF challenges in isolated ctf-sandbox containers.",
+  "author": {
+    "name": "Personal"
+  },
+  "license": "UNLICENSED",
+  "keywords": [
+    "ctf",
+    "security",
+    "solver",
+    "sandbox"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "CTF Agent Solver",
+    "shortDescription": "Solve CTF challenges with sandboxed solver agents",
+    "longDescription": "Coordinate Codex subagents by challenge type and analysis role. Each solver works in its own ctf-sandbox container, with evidence-based flag verification.",
+    "developerName": "Personal",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Solve this CTF challenge using ctf-sandbox.",
+      "Analyze this challenge with solver agents by role.",
+      "Verify this candidate CTF flag independently."
+    ],
+    "brandColor": "#D97706",
+    "screenshots": []
+  }
+}

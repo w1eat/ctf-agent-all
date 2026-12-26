@@ -41,7 +41,13 @@ async def test_single_challenge_prints_candidate_before_swarm_finishes(tmp_path,
     class Swarm:
         def __init__(self, **kwargs):
             self.on_candidate = kwargs["on_candidate"]
-            self.candidate_registry = SimpleNamespace(records={"FLAG[raw]": object()})
+            self.candidate_registry = SimpleNamespace(
+                records={
+                    "FLAG[raw]": SimpleNamespace(
+                        role="delivery", verification_level="unverified", evidence=[]
+                    )
+                }
+            )
 
         async def run(self):
             self.on_candidate("FLAG[raw]", "solver-a")

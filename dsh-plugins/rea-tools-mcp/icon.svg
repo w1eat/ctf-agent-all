@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="REA Analysis Tools">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0F172A"/>
+  <circle cx="27" cy="26" r="12" fill="none" stroke="#22D3EE" stroke-width="4"/>
+  <path d="M36 35l9 9" stroke="#22D3EE" stroke-width="4" stroke-linecap="round"/>
+  <path d="M23 21l-4 5 4 5" fill="none" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M31 21l4 5-4 5" fill="none" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M17 50h30" stroke="#64748B" stroke-width="3" stroke-linecap="round"/>
+</svg>

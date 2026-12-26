@@ -10,7 +10,6 @@ import pytest
 from backend.config import Settings
 from backend.platforms.browser_mcp import BrowserAutoPlatformAdapter
 
-
 PAGE = b"""<!doctype html><html><body>
 <textarea id="message"></textarea><button id="send" onclick="send()">Send</button>
 <div id="replies"></div><input id="flag"><button id="submit" onclick="submitFlag()">Submit</button>

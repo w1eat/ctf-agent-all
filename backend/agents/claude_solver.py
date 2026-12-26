@@ -42,9 +42,13 @@ from backend.solver_base import (
     FLAG_FOUND,
     GAVE_UP,
     NEEDS_INPUT,
+    PROVIDER_UNAVAILABLE,
     QUOTA_ERROR,
     TIMED_OUT,
     SolverResult,
+    is_provider_unavailable,
+    is_quota_error,
+    validate_challenge_package,
 )
 from backend.tracing import SolverTracer
 
@@ -80,8 +84,11 @@ class ClaudeSolver:
         analysis_gateway=None,
         check_coordinator_request=None,
         report_candidate=None,
+        verify_candidate=None,
+        rejection_fn=None,
     ) -> None:
         self.model_spec = model_spec
+        self.agent_id = model_spec
         self.model_id = model_id_from_spec(model_spec)
         self.challenge_dir = challenge_dir
         self.meta = meta
@@ -92,9 +99,12 @@ class ClaudeSolver:
         self.no_submit = no_submit
         self.submit_fn = submit_fn
         self.confirmation_fn = confirmation_fn
+        self.rejection_fn = rejection_fn
         self.message_bus = message_bus
         self.notify_coordinator = notify_coordinator
         self.report_candidate = report_candidate
+        self.verify_candidate = verify_candidate
+        self.assign_experiment = None
         self.request_coordinator = request_coordinator
         self.check_coordinator_request = check_coordinator_request
         self.knowledge_context = knowledge_context
@@ -108,7 +118,8 @@ class ClaudeSolver:
         self.sandbox: DockerSandbox | None = DockerSandbox(
             image=getattr(settings, "sandbox_image", "ctf-sandbox"),
             challenge_dir=challenge_dir,
-            memory_limit=getattr(settings, "container_memory_limit", "4g"),
+            memory_limit=getattr(settings, "container_memory_limit", "16g"),
+            run_id=str(getattr(settings, "challenge_run_id", "") or ""),
         )
         self.loop_detector = LoopDetector()
         self.hypothesis_tracker = HypothesisTracker()
@@ -141,7 +152,8 @@ class ClaudeSolver:
     async def start(self) -> None:
         self._validate_challenge_package()
         assert self.sandbox is not None
-        await self.sandbox.start()
+        if not getattr(self.sandbox, "_container", None):
+            await self.sandbox.start()
 
         self._container_id = self.sandbox.container_id
 
@@ -174,6 +186,7 @@ class ClaudeSolver:
             has_named_tools=False,
             knowledge_context=self.knowledge_context,
             role=self.role,
+            agent_roster=getattr(self, "agent_roster", ""),
             has_analysis_tools=self.analysis_gateway is not None,
             has_ghidra=ghidra_result.exit_code == 0,
             has_coordinator=self.request_coordinator is not None,
@@ -183,14 +196,22 @@ class ClaudeSolver:
         # Block Read/Write/Edit — model should use bash for file access.
         pending_loop_calls = {}
         coordination_tools = {"mcp__coordination__request_coordinator", "mcp__coordination__check_coordinator_request",
-                              "mcp__solver_checks__report_experiment", "mcp__solver_checks__report_candidate"}
+                              "mcp__solver_checks__report_experiment", "mcp__solver_checks__report_candidate",
+                              "mcp__solver_checks__verify_candidate",
+                              "mcp__solver_checks__assign_experiment"}
 
         async def sandbox_redirect(input_data, tool_use_id, context):
             try:
                 return await _sandbox_redirect_inner(input_data, tool_use_id, context)
             except Exception as e:
-                logger.warning(f"[{self.agent_name}] PreToolUse hook error: {e}")
-                return {}
+                logger.warning(f"[{self.agent_name}] PreToolUse hook error (failing closed): {e}")
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": f"Sandbox redirect hook failed safely: {e}",
+                    }
+                }
 
         async def _sandbox_redirect_inner(input_data, tool_use_id, context):
             if input_data.get("hook_event_name") != "PreToolUse":
@@ -273,44 +294,50 @@ class ClaudeSolver:
                         }
                     }
 
-                confirm_match = re.match(
-                    r"confirm_submission\s+(yes|no)\s+['\"]?(.+?)['\"]?(?:\s+(.+))?$",
-                    command.strip(),
-                    re.IGNORECASE,
-                )
-                if confirm_match:
-                    accepted = confirm_match.group(1).lower() == "yes"
-                    flag_val = confirm_match.group(2).strip()
-                    reason = (confirm_match.group(3) or "").strip()
-                    if self.no_submit:
-                        result_msg = "DRY RUN — submission confirmation is disabled because --no-submit is set."
-                    else:
-                        from backend.tools.core import do_confirm_submission
-                        result_msg, confirmed = await do_confirm_submission(
-                            self.platform, self.meta.name, flag_val, accepted, reason
-                        )
-                        if confirmed:
-                            if self._flag and self._flag.strip() != flag_val:
-                                self._evidence = ()
-                                self._solution_steps = ()
-                                self._exp_paths = ()
-                                self._artifact_paths = ()
-                                self._exp_run_command = ""
-                            self._confirmed = True
-                            self._flag = flag_val
-                            if self.confirmation_fn:
-                                self.confirmation_fn(flag_val)
-                            self.tracer.event("flag_confirmed", flag=flag_val, step=self._step_count)
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "allow",
-                            "updatedInput": {
-                                **tool_input,
-                                "command": f"echo {shlex.quote(result_msg)}",
-                            },
+                stripped_cmd = command.strip()
+                if stripped_cmd.lower().startswith("confirm_submission "):
+                    try:
+                        tokens = shlex.split(stripped_cmd)
+                    except ValueError:
+                        tokens = []
+                    if len(tokens) >= 3 and tokens[0].lower() == "confirm_submission" and tokens[1].lower() in {"yes", "no"}:
+                        accepted = tokens[1].lower() == "yes"
+                        flag_val = tokens[2].strip()
+                        reason = " ".join(tokens[3:]).strip()
+                        if self.no_submit:
+                            result_msg = "DRY RUN — submission confirmation is disabled because --no-submit is set."
+                        else:
+                            from backend.tools.core import do_confirm_submission
+                            result_msg, confirmed = await do_confirm_submission(
+                                self.platform,
+                                self.meta.name,
+                                flag_val,
+                                accepted,
+                                reason,
+                                rejection_fn=self.rejection_fn,
+                            )
+                            if confirmed:
+                                if self._flag and self._flag.strip() != flag_val:
+                                    self._evidence = ()
+                                    self._solution_steps = ()
+                                    self._exp_paths = ()
+                                    self._artifact_paths = ()
+                                    self._exp_run_command = ""
+                                self._confirmed = True
+                                self._flag = flag_val
+                                if self.confirmation_fn:
+                                    self.confirmation_fn(flag_val)
+                                self.tracer.event("flag_confirmed", flag=flag_val, step=self._step_count)
+                        return {
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "allow",
+                                "updatedInput": {
+                                    **tool_input,
+                                    "command": f"echo {shlex.quote(result_msg)}",
+                                },
+                            }
                         }
-                    }
 
                 # Intercept notify_coordinator commands
                 notify_match = re.match(r"notify_coordinator\s+['\"]?(.+?)['\"]?\s*$", command.strip())
@@ -382,9 +409,9 @@ class ClaudeSolver:
 
                 self.tracer.event("loop_warning", tool=original[0], step=self._step_count)
                 context_parts.append(LOOP_WARNING_MESSAGE)
-            if self._step_count % 5 == 0 and self.message_bus:
+            if self.message_bus:
                 from backend.tools.core import do_check_findings
-                findings = await do_check_findings(self.message_bus, self.model_spec)
+                findings = await do_check_findings(self.message_bus, getattr(self, "agent_id", self.model_spec))
                 if findings and "No new findings" not in findings:
                     context_parts.append(findings)
             if context_parts:
@@ -397,7 +424,7 @@ class ClaudeSolver:
 
         mcp_servers = {}
         allowed_tools = ["Bash", "WebFetch", "WebSearch"]
-        from backend.tools.candidate import do_report_candidate
+        from backend.tools.candidate import do_report_candidate, do_verify_candidate
         from backend.tools.checked import do_checked_bash
         from backend.tools.claude_checks import make_claude_solver_checks_server
         from backend.tools.hypothesis import do_report_experiment
@@ -410,7 +437,7 @@ class ClaudeSolver:
 
         async def _experiment_fn(args: dict) -> str:
             return await do_report_experiment(
-                self.hypothesis_tracker, self.message_bus, self.model_spec, self.role,
+                self.hypothesis_tracker, self.message_bus, getattr(self, "agent_id", self.model_spec), self.role,
                 hypothesis_id=args.get("hypothesis_id", ""), claim=args.get("claim", ""),
                 test_id=args.get("test_id", ""), outcome=args.get("outcome", ""),
                 observation=args.get("observation", ""), scope=args.get("scope", ""),
@@ -422,9 +449,29 @@ class ClaudeSolver:
                 self.report_candidate, self.notify_coordinator, args.get("flag", ""), args.get("evidence", ""),
             )
 
-        mcp_servers["solver_checks"] = make_claude_solver_checks_server(_checked_fn, _experiment_fn, _candidate_fn)
+        async def _verify_candidate_fn(args: dict) -> str:
+            return await do_verify_candidate(
+                self.verify_candidate,
+                args.get("flag", ""),
+                role=args.get("role", "delivery"),
+                data_flow_path=args.get("data_flow_path", ""),
+                command=args.get("command", ""),
+                verifier_name=args.get("verifier_name", "end-to-end"),
+                kind=args.get("kind", "local"),
+                timeout_seconds=args.get("timeout_seconds", 120),
+            )
+
+        async def _assignment_fn(args: dict) -> str:
+            if self.assign_experiment is None:
+                return "Experiment assignment is unavailable."
+            return await self.assign_experiment(args.get("target_agent_id", ""), args.get("experiment", ""))
+
+        mcp_servers["solver_checks"] = make_claude_solver_checks_server(
+            _checked_fn, _experiment_fn, _candidate_fn, _assignment_fn, _verify_candidate_fn
+        )
         allowed_tools.extend(["mcp__solver_checks__bash_checked", "mcp__solver_checks__report_experiment",
-                              "mcp__solver_checks__report_candidate"])
+                              "mcp__solver_checks__report_candidate", "mcp__solver_checks__verify_candidate",
+                              "mcp__solver_checks__assign_experiment"])
         interaction_method = getattr(self.platform, "interact_challenge", None)
         interaction_fn = None
         if callable(interaction_method):
@@ -493,20 +540,7 @@ class ClaudeSolver:
         logger.info(f"[{self.agent_name}] Claude SDK solver started")
 
     def _validate_challenge_package(self) -> None:
-        from pathlib import Path
-
-        has_files = bool(list_distfiles(self.challenge_dir))
-        has_remote = bool(self.meta.connection_info or self.meta.environment)
-        mode = (self.meta.challenge_mode or "").lower()
-        if mode in {"attachment", "hybrid"} and not has_files:
-            raise RuntimeError("ChallengeNotReadyError: attachment package is empty")
-        if mode == "remote" and not has_remote:
-            raise RuntimeError("ChallengeNotReadyError: remote environment is missing")
-        if mode in {"", "unknown"} and not has_files and not has_remote:
-            raise RuntimeError(
-                f"ChallengeNotReadyError: no attachment or environment for {self.meta.name}; "
-                f"expected {Path(self.challenge_dir) / 'distfiles'}"
-            )
+        validate_challenge_package(self.challenge_dir, self.meta)
 
     async def run_until_done_or_gave_up(self) -> SolverResult:
         if not self._client:
@@ -575,6 +609,24 @@ class ClaudeSolver:
                         if getattr(message, "subtype", "") == "error_max_budget_usd":
                             self._findings = "Cost budget exhausted"
                             raise SolverStructuredStopError(BUDGET_EXHAUSTED)
+                        if getattr(message, "is_error", False) and not self._confirmed:
+                            err_parts = [
+                                str(item) for item in (getattr(message, "errors", None) or ()) if item
+                            ]
+                            res_text = getattr(message, "result", None)
+                            if res_text:
+                                err_parts.append(str(res_text))
+                            api_status = getattr(message, "api_error_status", None)
+                            if api_status:
+                                err_parts.append(f"status={api_status}")
+                            err_msg = " | ".join(err_parts) or "Claude SDK returned an error result"
+                            self._findings = err_msg[:2000]
+                            self.tracer.event("error", error=err_msg)
+                            if is_quota_error(err_msg):
+                                raise SolverStructuredStopError(QUOTA_ERROR)
+                            if is_provider_unavailable(err_msg):
+                                raise SolverStructuredStopError(PROVIDER_UNAVAILABLE)
+                            raise SolverStructuredStopError(ERROR)
                         output = getattr(message, "structured_output", None)
                         if output and output.get("type") in {"flag_found", "candidate_found"}:
                             proposed_flag = str(output.get("flag") or "")
@@ -651,16 +703,24 @@ class ClaudeSolver:
                     pass
                 self._client = None
                 self._session_id = None
-            return self._result(TIMED_OUT)
+            return self._result(
+                TIMED_OUT,
+                run_steps=self._step_count - steps_before,
+                run_cost=self._cost_usd - cost_before,
+            )
         except Exception as e:
             error_str = str(e)
             logger.error(f"[{self.agent_name}] Error: {e}", exc_info=True)
             previous = self._findings.strip()
             self._findings = (previous[:1950] + " | Solver error") if previous else f"Error: {e}"
             self.tracer.event("error", error=error_str)
-            if "quota" in error_str.lower() or "rate" in error_str.lower() or "overloaded" in error_str.lower():
-                return self._result(QUOTA_ERROR)
-            return self._result(ERROR)
+            run_steps = self._step_count - steps_before
+            run_cost = self._cost_usd - cost_before
+            if is_quota_error(error_str):
+                return self._result(QUOTA_ERROR, run_steps=run_steps, run_cost=run_cost)
+            if is_provider_unavailable(error_str):
+                return self._result(PROVIDER_UNAVAILABLE, run_steps=run_steps, run_cost=run_cost)
+            return self._result(ERROR, run_steps=run_steps, run_cost=run_cost)
         finally:
             self._usage_ledger.finish()
 
