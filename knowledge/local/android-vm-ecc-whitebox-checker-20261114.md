@@ -1,7 +1,8 @@
 ---
-title: "Android 自定义 VM、椭圆曲线线索与校验器复核"
-source_challenge: "SuperMall 白盒 Vault"
-verification_status: pending
+title: Android 自定义 VM、椭圆曲线线索与校验器复核
+source_challenge: SuperMall 白盒 Vault
+verification_status: verified
+confirmation_source: operator_reviewed
 ---
 
 # Android 自定义 VM、椭圆曲线线索与校验器复核

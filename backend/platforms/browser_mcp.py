@@ -1143,6 +1143,45 @@ class BrowserAutoPlatformAdapter:
             self._solved.add(bundle.name)
         return self._write_bundle(bundle)
 
+    def bind_local_challenge(
+        self,
+        challenge_dir: str | Path,
+        *,
+        native_id: str,
+        name: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> ChallengeBundle:
+        """Bind an existing local challenge directory in memory for flag submission without mutating disk."""
+        ch_path = Path(challenge_dir)
+        nid = str(native_id or name).strip()
+        ch_name = str(name or ch_path.name).strip()
+        existing = self._bundles.get(ch_name) or next(
+            (item for item in self._bundles.values() if item.native_id == nid),
+            None,
+        )
+        if existing is not None:
+            self._directories.setdefault(existing.name, ch_path)
+            return existing
+
+        raw = dict(metadata or {})
+        payload: dict[str, Any] = {
+            "platform": str(raw.get("platform") or "browser-auto"),
+            "native_id": nid,
+            "name": ch_name,
+            "category": str(raw.get("category") or "unknown"),
+            "value": int(raw.get("value") or 0),
+            "description": str(raw.get("description") or ""),
+            "connection_info": str(raw.get("connection_info") or ""),
+            "challenge_url": str(raw.get("challenge_url") or ""),
+            "environment": dict(raw.get("environment") or {}) if isinstance(raw.get("environment"), dict) else {},
+            "files": [str(f) for f in (raw.get("files") or []) if isinstance(f, str)],
+            "state": ChallengeState.READY,
+        }
+        bundle = ChallengeBundle.model_validate(payload).normalized()
+        self._bundles[bundle.name] = bundle
+        self._directories[bundle.name] = ch_path
+        return bundle
+
     def _set_bundle_state(
         self, bundle: ChallengeBundle, state: ChallengeState, reason: str = ""
     ) -> ChallengeBundle:

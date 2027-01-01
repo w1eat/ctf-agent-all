@@ -1060,7 +1060,7 @@ export function ChatWorkbenchPage({
       if (rest) await handleSend(rest);
       return;
     }
-    if (cmd === '/swarm' || cmd === '/parallel') {
+    if (cmd === '/swarm') {
       await onPatchSettings({ agent_mode: 'swarm_race' });
       showToast('已切换为「难题多路攻坚模式（Swarm Race）」');
       setInput('');
@@ -1847,9 +1847,9 @@ export function ChatWorkbenchPage({
                     <select
                       className="chip-select"
                       value={
-                        settings?.agent_mode === 'swarm_race' || settings?.agent_mode === 'parallel'
+                        settings?.agent_mode === 'swarm_race'
                           ? 'swarm_race'
-                          : settings?.agent_mode === 'plan'
+                          : settings?.agent_mode === 'plan' || settings?.agent_mode === 'parallel'
                             ? 'plan'
                             : 'auto'
                       }
@@ -1857,7 +1857,7 @@ export function ChatWorkbenchPage({
                       title="自主指挥官模式在单题长时未解时会自动触发规划审阅+难题多路攻坚"
                     >
                       <option value="auto">模式: 自主指挥官 (自动升级)</option>
-                      <option value="swarm_race">模式: 难题多路攻坚</option>
+                      <option value="swarm_race">模式: 难题多路攻坚 (Swarm Race)</option>
                       <option value="plan">模式: 规划审阅 (只读)</option>
                     </select>
                     <button

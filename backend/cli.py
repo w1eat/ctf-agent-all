@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
 import click
 from rich.console import Console
@@ -48,6 +49,12 @@ def _setup_logging(verbose: bool = False) -> None:
 @click.option("--ctfd-token", default=None, help="CTFd API token (overrides .env)")
 @click.option("--image", default=None, help="Docker sandbox image name (overrides .env)")
 @click.option("--models", multiple=True, help="Model specs (default: all configured)")
+@click.option(
+    "--hypothesis",
+    "initial_hypotheses",
+    multiple=True,
+    help="Initial orthogonal attack hypothesis per solver instance (repeat per model).",
+)
 @click.option("--challenge", default=None, help="Solve a single challenge directory")
 @click.option("--challenges-dir", default="challenges", help="Directory for challenge files")
 @click.option(
@@ -97,6 +104,7 @@ def main(
     ctfd_token: str | None,
     image: str | None,
     models: tuple[str, ...],
+    initial_hypotheses: tuple[str, ...],
     challenge: str | None,
     challenges_dir: str,
     solver_mcp_config: Path | None,
@@ -178,10 +186,13 @@ def main(
     no_submit = no_submit or not submit
 
     if challenge and submit:
-        raise click.UsageError(
-            "--submit requires the coordinator's Playwright platform flow; "
-            "do not combine it with --challenge. Use --platform auto without --challenge."
-        )
+        remote_url = (settings.platform_url or settings.ctfd_url or "").strip()
+        if str(settings.platform or "").lower() != "auto" or not remote_url:
+            logging.warning(
+                "Single-challenge --submit requires --platform auto with a remote platform URL; "
+                "falling back to local dry-run verification (--no-submit)."
+            )
+            no_submit = True
 
     if models:
         model_specs = list(models)
@@ -219,7 +230,12 @@ def main(
     with log_context:
         console.print("[bold]CTCO Solver Swarm[/bold]")
         if challenge:
-            console.print(f"  Platform: local (single challenge: {challenge})")
+            single_plat_label = (
+                f"{settings.platform} ({settings.platform_url or settings.ctfd_url})"
+                if not no_submit
+                else "local"
+            )
+            console.print(f"  Platform: {single_plat_label} (single challenge: {challenge})")
         else:
             console.print(f"  Platform: {settings.platform} ({settings.platform_url or settings.ctfd_url})")
         console.print(f"  Models: {', '.join(model_specs)}")
@@ -246,7 +262,20 @@ def main(
         console.print()
 
         if challenge:
-            asyncio.run(_run_single(settings, challenge, model_specs, no_submit, settings.max_concurrent_challenges))
+            clean_hyps = [str(h).strip() for h in initial_hypotheses if str(h).strip()]
+            if clean_hyps:
+                asyncio.run(
+                    _run_single(
+                        settings,
+                        challenge,
+                        model_specs,
+                        no_submit,
+                        settings.max_concurrent_challenges,
+                        initial_hypotheses=clean_hyps,
+                    )
+                )
+            else:
+                asyncio.run(_run_single(settings, challenge, model_specs, no_submit, settings.max_concurrent_challenges))
         else:
             from backend.platforms.browser_mcp import BrowserProfileInUseError
 
@@ -269,6 +298,8 @@ async def _run_single(
     model_specs: list[str],
     no_submit: bool,
     max_challenges: int,
+    *,
+    initial_hypotheses: list[str] | None = None,
 ) -> None:
     """Run a single challenge with a swarm."""
     from backend.agents.swarm import ChallengeSwarm
@@ -291,21 +322,55 @@ async def _run_single(
     meta = ChallengeMeta.from_yaml(meta_path)
     console.print(f"[bold]Challenge:[/bold] {meta.name} ({meta.category}, {meta.value} pts)")
 
-    platform = LocalPlatformAdapter(str(challenge_path.parent), settings=settings, allow_submit=False)
-    await platform.start()
+    local_platform = LocalPlatformAdapter(str(challenge_path.parent), settings=settings, allow_submit=False)
+    await local_platform.start()
+    submit_platform: Any = None
+    platform: Any = local_platform
     cost_tracker = CostTracker()
     analysis_gateway = None
     try:
-        package_state = await platform.get_challenge_state(meta.name)
+        package_state = await local_platform.get_challenge_state(meta.name)
         if package_state.get("state") == "waiting_for_environment" and meta.environment.get("source") in ("compose", "docker-compose"):
-            await platform.start_environment(meta.name)
-            package_state = await platform.get_challenge_state(meta.name)
+            await local_platform.start_environment(meta.name)
+            package_state = await local_platform.get_challenge_state(meta.name)
         if package_state.get("state") != "ready":
             raise click.ClickException(
                 f"Challenge {meta.name!r} is not ready: {package_state.get('reason') or package_state.get('state')}"
             )
         meta.connection_info = package_state.get("connection_info") or meta.connection_info
         meta.environment = package_state.get("environment") or meta.environment
+        if (
+            not no_submit
+            and str(getattr(settings, "platform", "local")).lower() == "auto"
+            and (getattr(settings, "platform_url", "") or getattr(settings, "ctfd_url", ""))
+        ):
+            import yaml
+
+            from backend.platforms.factory import create_platform
+
+            submit_platform = create_platform(settings, str(challenge_path.parent), allow_submit=True)
+            await submit_platform.start()
+            raw_meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
+            native_id = str(raw_meta.get("native_id") or raw_meta.get("id") or meta.name)
+            bind_fn = getattr(submit_platform, "bind_local_challenge", None)
+            if callable(bind_fn):
+                bind_fn(challenge_path, native_id=native_id, name=meta.name, metadata=raw_meta)
+            recipes = getattr(submit_platform, "recipes", None)
+            base_url = str(getattr(submit_platform, "base_url", "") or "")
+            if recipes is not None and base_url:
+                try:
+                    if recipes.load(base_url, native_id) is None:
+                        logging.warning(
+                            "Single-challenge --submit enabled for %s (native_id=%s), "
+                            "but no saved Playwright submission recipe was found for %s; "
+                            "submit_flag will require a saved recipe.",
+                            meta.name,
+                            native_id,
+                            base_url,
+                        )
+                except Exception:
+                    logging.debug("Could not pre-check submission recipe for %s", meta.name, exc_info=True)
+            platform = submit_platform
 
         analysis_gateway = SolverMcpGateway(settings.solver_mcp_config) if settings.solver_mcp_config else None
         if analysis_gateway:
@@ -341,6 +406,9 @@ async def _run_single(
                 label = "FLAG CANDIDATE (unverified)"
             console.print(f"{label}: {flag} [source: {source}]{detail}", markup=False)
 
+        swarm_kwargs: dict[str, Any] = {}
+        if initial_hypotheses:
+            swarm_kwargs["initial_hypotheses"] = list(initial_hypotheses)
         swarm = ChallengeSwarm(
             challenge_dir=str(challenge_path),
             meta=meta,
@@ -349,6 +417,7 @@ async def _run_single(
             settings=settings,
             model_specs=model_specs,
             no_submit=no_submit,
+            **swarm_kwargs,
             analysis_gateway=analysis_gateway,
             writeup_manager=manager,
             on_candidate=_print_candidate,
@@ -420,7 +489,9 @@ async def _run_single(
         if analysis_gateway:
             await analysis_gateway.release_challenge(meta.name)
             await analysis_gateway.close()
-        await platform.close()
+        if submit_platform is not None:
+            await submit_platform.close()
+        await local_platform.close()
 
 
 async def _run_coordinator(

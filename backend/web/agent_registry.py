@@ -42,6 +42,7 @@ ALL_TOOL_GROUPS: dict[str, dict[str, Any]] = {
             "list_solve_jobs",
             "wait_for_solve_jobs",
             "get_solve_job_logs",
+            "inspect_solver_transcript",
             "guide_solve_job",
             "send_coordinator_message",
             "confirm_platform_login",

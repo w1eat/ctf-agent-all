@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, PromptedOutput
 from pydantic_ai.usage import RunUsage
 
-from backend.model_output import CompleteJSONOutput
+from backend.model_output import CompleteJSONOutput, _complete_json_containers
 from backend.model_usage import ModelUsageMonitor
 from backend.model_usage import current_usage_accounting as _accounting
 from backend.model_usage import usage_accounting as writeup_usage
@@ -133,6 +133,79 @@ async def _write_pydantic(settings: Any, model_spec: str, prompt: str) -> dict[s
         monitor.finish(usage)
         logger.info("Writeup model %s: %s", model_spec, tracker.format_usage(agent_name) or "usage unavailable")
     return _validate_sections(result.output)
+
+
+def _parse_json_sections_text(text: str) -> Any:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError("writeup model returned empty text")
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2:
+            body_lines = lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+            cleaned = "\n".join(body_lines).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        completed = _complete_json_containers(cleaned)
+        if completed is not None:
+            return json.loads(completed)
+        first_brace = cleaned.find("{")
+        if first_brace != -1:
+            candidate_slice = cleaned[first_brace:]
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(candidate_slice)
+                return obj
+            except json.JSONDecodeError:
+                completed_slice = _complete_json_containers(candidate_slice)
+                if completed_slice is not None:
+                    return json.loads(completed_slice)
+        raise ValueError("writeup model did not return a valid JSON object") from None
+
+
+async def _write_brain_llm(settings: Any, model_spec: str, prompt: str) -> dict[str, Any]:
+    from backend.runtime import brain_config_from_model_spec
+    from backend.web.llm_brain import LLMBrainClient
+
+    store = None
+    try:
+        from backend.web.store import WebUIStore
+
+        store = WebUIStore()
+    except Exception:
+        store = None
+
+    provider = provider_from_spec(model_spec)
+    model_id = model_id_from_spec(model_spec)
+    brain_cfg = brain_config_from_model_spec(model_spec, settings, store=store)
+    if not brain_cfg.is_configured():
+        raise ValueError(f"Writeup model {model_spec} is missing API key or endpoint configuration")
+    client = LLMBrainClient(brain_cfg, transport=getattr(settings, "_http_transport", None))
+    tracker, agent_name = _accounting(model_spec)
+    resp = await client.complete(
+        system_prompt=_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": prompt}],
+        tools=[],
+        reasoning_effort=effort_from_spec(model_spec) or "medium",
+    )
+    try:
+        if resp.usage:
+            tracker.record_tokens(
+                agent_name,
+                model_id,
+                input_tokens=int(resp.usage.get("prompt_tokens") or 0),
+                output_tokens=int(resp.usage.get("completion_tokens") or 0),
+                cache_read_tokens=int(resp.usage.get("cached_prompt_tokens") or 0),
+                cache_write_tokens=int(resp.usage.get("cache_write_tokens") or 0),
+                provider_spec=provider,
+                duration_seconds=float(resp.latency_ms or 0.0) / 1000.0,
+                category="writeup",
+            )
+    finally:
+        logger.info("Writeup model %s: %s", model_spec, tracker.format_usage(agent_name) or "usage unavailable")
+    if resp.raw_error:
+        raise RuntimeError(f"Writeup model {model_spec} failed: {resp.raw_error}")
+    return _validate_sections(_parse_json_sections_text(resp.content))
 
 
 async def _write_claude(model_spec: str, prompt: str) -> dict[str, Any]:
@@ -329,6 +402,8 @@ async def write_solution_sections(
                 return await _write_claude(model_spec, prompt)
             if provider == "codex":
                 return await _CodexWriter(model_spec).run(prompt)
+            if provider in {"anthropic", "ollama", "gemini"}:
+                return await _write_brain_llm(settings, model_spec, prompt)
             if provider in {"openai", "bedrock", "google", "deepseek", "zen", "azure"}:
                 return await _write_pydantic(settings, model_spec, prompt)
             raise ValueError(f"Unsupported writeup model provider: {provider}")

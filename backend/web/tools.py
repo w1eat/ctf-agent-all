@@ -61,6 +61,7 @@ TOOL_LABELS: dict[str, str] = {
     "list_solve_jobs": "查看求解任务列表",
     "wait_for_solve_jobs": "响应式等待求解器子代理事件",
     "get_solve_job_logs": "读取实时求解日志",
+    "inspect_solver_transcript": "读取求解器结构化步骤与完整工具输出",
     "guide_solve_job": "向运行中求解器注入实时纠偏指导",
     "send_coordinator_message": "向 Coordinator 注入实时指令",
     "confirm_platform_login": "确认浏览器登录完成并继续",
@@ -562,6 +563,200 @@ def inspect_sandbox_status(repo_root: Path, image_name: str = "ctf-sandbox") -> 
 def decode_base64_attachment(raw_b64: str) -> bytes:
     cleaned = raw_b64.split(",", 1)[1] if "," in raw_b64 and raw_b64.startswith("data:") else raw_b64
     return base64.b64decode(cleaned)
+
+
+def read_solver_transcript(
+    repo_root: Path,
+    *,
+    run_id: str,
+    agent: str = "",
+    last_n: int = 8,
+    max_chars_per_entry: int = 1600,
+) -> dict[str, Any]:
+    """Read structured step-by-step tool calls and outputs from live solver transcripts, events, or traces."""
+    clean_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", (run_id or "").strip()).strip("_")
+    if not clean_rid:
+        raise ValueError("run_id 不能为空")
+    cap_n = max(1, min(int(last_n or 8), 30))
+    cap_chars = max(200, min(int(max_chars_per_entry or 1600), 6000))
+    agent_low = (agent or "").strip().lower()
+    agent_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", agent_low).strip("_")
+    rid_low = clean_rid.lower()
+    short_rid = rid_low[:8]
+
+    def _matches_agent(text: str) -> bool:
+        if not agent_low:
+            return True
+        low = text.lower()
+        return agent_low in low or (bool(agent_slug) and agent_slug in low)
+
+    transcripts_dir = repo_root / ".runtime" / "transcripts"
+    candidates: list[Path] = []
+    source_kind = "transcript"
+    if transcripts_dir.is_dir():
+        # Prefer real-time per-step live transcripts; fall back to compacted solver archives
+        for pattern in ("live_*.jsonl", "solver_*.jsonl"):
+            for p in sorted(transcripts_dir.glob(pattern), key=lambda x: x.stat().st_mtime, reverse=True):
+                pname_low = p.name.lower()
+                if rid_low in pname_low and _matches_agent(pname_low):
+                    candidates.append(p)
+            if candidates:
+                break
+
+    if not candidates:
+        events_dir = repo_root / ".runtime" / "solver_events"
+        exact_ev = events_dir / f"{clean_rid}.jsonl"
+        if exact_ev.is_file():
+            candidates.append(exact_ev)
+            source_kind = "solver_events"
+        elif events_dir.is_dir():
+            for p in sorted(events_dir.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True):
+                if rid_low in p.name.lower():
+                    candidates.append(p)
+            if candidates:
+                source_kind = "solver_events"
+
+    if not candidates:
+        source_kind = "trace"
+        logs_dir = repo_root / "logs"
+        if logs_dir.is_dir():
+            trace_files = sorted(logs_dir.glob("trace-*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+            for p in trace_files[:80]:
+                name_low = p.name.lower()
+                matched_rid = rid_low in name_low or (len(short_rid) >= 6 and short_rid in name_low)
+                header_agent_blob = name_low
+                if not matched_rid:
+                    # SolverTracer filenames are trace-{challenge}-{model}-{ts}-{uuid8}.jsonl;
+                    # run_id is recorded inside the leading start/finish events.
+                    try:
+                        with p.open("r", encoding="utf-8", errors="replace") as fh:
+                            for _ in range(5):
+                                head_ln = fh.readline()
+                                if not head_ln:
+                                    break
+                                try:
+                                    head_obj = json.loads(head_ln)
+                                except json.JSONDecodeError:
+                                    continue
+                                if not isinstance(head_obj, dict):
+                                    continue
+                                h_rid = str(head_obj.get("run_id") or "").strip().lower()
+                                if h_rid and (h_rid == rid_low or (len(short_rid) >= 6 and h_rid.startswith(short_rid))):
+                                    matched_rid = True
+                                    header_agent_blob += " " + str(head_obj.get("model") or "")
+                                    break
+                    except OSError:
+                        continue
+                if matched_rid and _matches_agent(header_agent_blob):
+                    candidates.append(p)
+
+    def _clip_str(val: Any) -> str:
+        s = str(val or "")
+        if _SECRET_KEY_RE.search(s):
+            s = re.sub(
+                r"(?i)((?:api[_-]?key|token|secret|password|authorization|bearer)\s*[:=]\s*(?:(?:bearer|token|basic)\s+)?)([^\s,\"']+)",
+                r"\1[REDACTED]",
+                s,
+            )
+        return s if len(s) <= cap_chars else f"{s[:cap_chars]}... [truncated {len(s) - cap_chars} chars]"
+
+    def _redact_nested(val: Any) -> Any:
+        val = redact_mapping(val)
+        if isinstance(val, dict):
+            return {k: _redact_nested(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_redact_nested(x) for x in val]
+        if isinstance(val, str):
+            return _clip_str(val)
+        return val
+
+    files_out: list[str] = []
+    entries: list[dict[str, Any]] = []
+    for fpath in candidates[:4]:
+        rel_name = str(fpath.relative_to(repo_root)).replace("\\", "/")
+        files_out.append(rel_name)
+        try:
+            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        parsed_rows: list[dict[str, Any]] = []
+        for raw_ln in lines:
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if source_kind == "transcript":
+                role = str(obj.get("role") or "")
+                if role == "system":
+                    continue
+                item: dict[str, Any] = {"file": rel_name, "role": role}
+                if obj.get("step") is not None:
+                    item["step"] = obj["step"]
+                if obj.get("agent"):
+                    item["agent"] = str(obj["agent"])
+                if obj.get("challenge"):
+                    item["challenge"] = str(obj["challenge"])
+                tool_name = obj.get("tool") or obj.get("name")
+                if tool_name:
+                    item["tool"] = str(tool_name)
+                if obj.get("args") is not None:
+                    item["args"] = _redact_nested(obj["args"])
+                if obj.get("tool_calls"):
+                    item["tool_calls"] = _redact_nested(obj["tool_calls"])
+                if obj.get("content"):
+                    item["content"] = _clip_str(obj["content"])
+                parsed_rows.append(item)
+            elif source_kind == "solver_events":
+                ev_agent = str(obj.get("agent") or obj.get("model") or "")
+                if agent_low and not _matches_agent(ev_agent):
+                    continue
+                ev_kind = str(obj.get("event") or "")
+                if ev_kind not in {"tool_end", "solver_alert", "flag_confirmed", "solver_finish", "compacted"}:
+                    continue
+                ev_data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+                parsed_rows.append(
+                    {
+                        "file": rel_name,
+                        "type": ev_kind,
+                        "challenge": str(obj.get("challenge") or ""),
+                        "agent": ev_agent,
+                        "step": ev_data.get("step"),
+                        "tool": ev_data.get("name") or ev_data.get("tool"),
+                        "detail": _clip_str(
+                            ev_data.get("preview")
+                            or ev_data.get("detail")
+                            or ev_data.get("flag")
+                            or ev_data
+                        ),
+                    }
+                )
+            else:
+                ev_type = str(obj.get("type") or obj.get("event") or "")
+                if ev_type not in {"tool_call", "tool_result", "assigned_hypothesis", "coordinator_guidance_received", "blocked"}:
+                    continue
+                parsed_rows.append(
+                    {
+                        "file": rel_name,
+                        "type": ev_type,
+                        "step": obj.get("step"),
+                        "tool": obj.get("tool"),
+                        "detail": _clip_str(obj.get("args") or obj.get("result") or obj.get("hypothesis") or obj),
+                    }
+                )
+        entries.extend(parsed_rows[-cap_n:])
+
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "source_kind": source_kind if files_out else "none",
+        "matched_files": files_out,
+        "entries": entries[-(cap_n * max(1, len(files_out))):],
+    }
 
 
 def _is_private_or_loopback_host(url: str) -> bool:
@@ -1208,6 +1403,11 @@ class CtfAgentToolRegistry:
                         "platform": {"type": "string", "enum": ["local", "ctfd", "auto"], "description": "mode='coordinator' 时的平台类型"},
                         "platform_url": {"type": "string", "description": "平台 URL（ctfd/auto 模式可选）"},
                         "models": {"type": "array", "items": {"type": "string"}, "description": "求解模型列表，如 ['deepseek/deepseek-chat']；留空使用系统默认"},
+                        "initial_hypotheses": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选（Swarm Race 强烈推荐）：与 models 列表按位置一一对应的第 0 步正交攻击假设，避免多路并发实例重复完全相同的初期侦察",
+                        },
                         "coordinator": {"type": "string", "description": "Coordinator ID（ctco / claude / codex 或自定义 Agent ID）"},
                         "challenge_types": {"type": "array", "items": {"type": "string"}, "description": "优先求解题型列表"},
                         "login": {"type": "boolean", "description": "auto 模式下是否弹出有头浏览器等待人工完成一次平台登录（默认 false）"},
@@ -1263,13 +1463,35 @@ class CtfAgentToolRegistry:
                 },
             },
             {
+                "name": "inspect_solver_transcript",
+                "description": "深度读取指定求解任务 run_id 下底层 UnifiedSolver 的最近 N 步结构化工具调用参数与完整输出节选（不再受终端 stdout 160 字符截断限制，适合在 guide_solve_job 纠偏前精准诊断卡点）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "run_id": {"type": "string", "description": "求解任务 run_id"},
+                        "agent": {"type": "string", "description": "可选：按模型名或子代理标识过滤"},
+                        "last_n": {"type": "integer", "description": "每个子代理返回最近多少条结构化消息（1~30，默认 8）"},
+                    },
+                    "required": ["run_id"],
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "guide_solve_job",
-                "description": "向正在运行的单题 UnifiedSolver 求解器子代理实时注入纠偏指导/新线索/换向策略（无需杀进程重启，不丢失沙箱工作区现场；适合发现子代理跑偏、卡循环或靶机已重启时使用）。",
+                "description": "向正在运行的 UnifiedSolver 求解器子代理实时注入纠偏指导/新线索/换向策略（无需杀进程重启，不丢失沙箱工作区现场；可通过 challenge 与 target_agent 定向投递给指定题目或 Swarm 竞速实例，避免多路串扰）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "run_id": {"type": "string", "description": "正在运行的求解任务 run_id"},
                         "guidance": {"type": "string", "description": "具体明确的纠偏建议、漏洞切入点、已排除方向或最新靶机地址"},
+                        "challenge": {
+                            "type": "string",
+                            "description": "可选：仅向该题目名或题目目录对应的求解器投递（留空则对当前 run_id 下所有题目生效）",
+                        },
+                        "target_agent": {
+                            "type": "string",
+                            "description": "可选：仅向指定模型/Agent 实例（如 agent_id、model_spec 或 role）投递，避免干扰多路竞速中的其他假设分支",
+                        },
                     },
                     "required": ["run_id", "guidance"],
                     "additionalProperties": False,
@@ -1728,6 +1950,9 @@ class CtfAgentToolRegistry:
                 platform=str(args.get("platform") or settings.default_platform),
                 platform_url=str(args.get("platform_url") or ""),
                 models=[str(m) for m in models],
+                initial_hypotheses=[
+                    str(h).strip() for h in (args.get("initial_hypotheses") or []) if str(h).strip()
+                ],
                 coordinator=str(args.get("coordinator") or settings.default_coordinator),
                 challenge_types=[str(x) for x in (args.get("challenge_types") or [])],
                 solver_mcp_config=settings.default_solver_mcp_config,
@@ -1785,11 +2010,22 @@ class CtfAgentToolRegistry:
                 "logs": logs[-tail:],
             }
 
+        if name == "inspect_solver_transcript":
+            return await asyncio.to_thread(
+                read_solver_transcript,
+                self.repo_root,
+                run_id=str(args.get("run_id") or ""),
+                agent=str(args.get("agent") or ""),
+                last_n=int(args.get("last_n") or 8),
+            )
+
         if name == "guide_solve_job":
             return self.job_manager.send_solver_guidance(
                 str(args.get("run_id") or ""),
                 str(args.get("guidance") or ""),
                 sender="coordinator",
+                challenge=str(args.get("challenge") or ""),
+                target_agent=str(args.get("target_agent") or ""),
             )
 
         if name == "send_coordinator_message":

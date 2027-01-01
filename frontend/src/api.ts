@@ -1,10 +1,103 @@
 const BASE = '';
+const UI_TOKEN_STORAGE_KEY = 'ctco_ui_token';
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
+// Auto-capture ?token=... on initial browser load when launched with --ui-token
+if (typeof window !== 'undefined') {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const urlTok = (params.get('token') || params.get('ui_token') || '').trim();
+    if (urlTok) {
+      window.localStorage.setItem(UI_TOKEN_STORAGE_KEY, urlTok);
+      params.delete('token');
+      params.delete('ui_token');
+      const cleanQs = params.toString();
+      const cleanUrl =
+        window.location.pathname + (cleanQs ? `?${cleanQs}` : '') + window.location.hash;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getUiToken(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(UI_TOKEN_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setUiToken(token: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = token.trim();
+    if (clean) {
+      window.localStorage.setItem(UI_TOKEN_STORAGE_KEY, clean);
+    } else {
+      window.localStorage.removeItem(UI_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function authHeaders(): Record<string, string> {
+  const tok = getUiToken();
+  return tok ? { 'X-CTCO-Token': tok } : {};
+}
+
+export function buildAuthedUrl(path: string): string {
+  const tok = getUiToken();
+  if (!tok) return `${BASE}${path}`;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${BASE}${path}${sep}token=${encodeURIComponent(tok)}`;
+}
+
+let promptingToken = false;
+let lastPromptCancelledAt = 0;
+
+function promptForUiTokenOnce(sentToken: string): boolean {
+  if (typeof window === 'undefined') return false;
+  // Another parallel 401 handler already captured a fresh token; retry silently without prompting again.
+  const latest = getUiToken();
+  if (latest && latest !== sentToken) return true;
+  if (promptingToken) return false;
+  // Avoid nagging the user with N consecutive prompts when parallel startup requests all 401 after Cancel.
+  if (Date.now() - lastPromptCancelledAt < 5000) return false;
+  promptingToken = true;
+  try {
+    const entered = window.prompt(
+      '当前 CTCO 控制台已启用访问口令保护（CTCO_UI_TOKEN），请输入访问口令：',
+      latest,
+    );
+    if (entered && entered.trim()) {
+      setUiToken(entered.trim());
+      lastPromptCancelledAt = 0;
+      return true;
+    }
+    lastPromptCancelledAt = Date.now();
+    return false;
+  } finally {
+    promptingToken = false;
+  }
+}
+
+async function req<T>(url: string, init?: RequestInit, retried = false): Promise<T> {
+  const sentToken = getUiToken();
+  const { headers: initHeaders, ...restInit } = init || {};
   const resp = await fetch(`${BASE}${url}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
+    ...restInit,
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(),
+      ...(initHeaders || {}),
+    },
   });
+  if (resp.status === 401 && !retried && promptForUiTokenOnce(sentToken)) {
+    return req<T>(url, init, true);
+  }
   if (!resp.ok) {
     const txt = await resp.text();
     let detail = txt;
@@ -148,15 +241,31 @@ export const api = {
       { method: 'DELETE' },
     ),
   stopJob: (runId: string) => req<any>(`/api/jobs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }),
-  messageJob: (runId: string, message: string) =>
+  messageJob: (
+    runId: string,
+    message: string,
+    opts?: { challenge?: string; target_agent?: string },
+  ) =>
     req<any>(`/api/jobs/${encodeURIComponent(runId)}/message`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({
+        message,
+        challenge: opts?.challenge || '',
+        target_agent: opts?.target_agent || '',
+      }),
     }),
-  guideJob: (runId: string, guidance: string) =>
+  guideJob: (
+    runId: string,
+    guidance: string,
+    opts?: { challenge?: string; target_agent?: string },
+  ) =>
     req<any>(`/api/jobs/${encodeURIComponent(runId)}/guide`, {
       method: 'POST',
-      body: JSON.stringify({ guidance }),
+      body: JSON.stringify({
+        guidance,
+        challenge: opts?.challenge || '',
+        target_agent: opts?.target_agent || '',
+      }),
     }),
   confirmJobLogin: (runId: string) =>
     req<any>(`/api/jobs/${encodeURIComponent(runId)}/confirm-login`, { method: 'POST' }),
@@ -278,12 +387,21 @@ export async function streamChatTurn(
   onEvent: (event: string, data: any) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const resp = await fetch(`${BASE}/api/chat/threads/${threadId}/chat`, {
+  const sentToken = getUiToken();
+  let resp = await fetch(`${BASE}/api/chat/threads/${threadId}/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
     signal,
   });
+  if (resp.status === 401 && promptForUiTokenOnce(sentToken)) {
+    resp = await fetch(`${BASE}/api/chat/threads/${threadId}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(body),
+      signal,
+    });
+  }
   await consumeSSE(resp, onEvent);
 }
 
@@ -292,10 +410,18 @@ export async function attachChatStream(
   onEvent: (event: string, data: any) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const resp = await fetch(`${BASE}/api/chat/threads/${threadId}/stream`, {
+  const sentToken = getUiToken();
+  let resp = await fetch(`${BASE}/api/chat/threads/${threadId}/stream`, {
     method: 'GET',
-    headers: { Accept: 'text/event-stream' },
+    headers: { Accept: 'text/event-stream', ...authHeaders() },
     signal,
   });
+  if (resp.status === 401 && promptForUiTokenOnce(sentToken)) {
+    resp = await fetch(`${BASE}/api/chat/threads/${threadId}/stream`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', ...authHeaders() },
+      signal,
+    });
+  }
   await consumeSSE(resp, onEvent);
 }

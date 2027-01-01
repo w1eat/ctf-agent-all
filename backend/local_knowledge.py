@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -31,7 +32,7 @@ _SENSITIVE = re.compile(
     r"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>()]+|"
     r"\bbearer\s+\S+|"
     r"\b(?:[a-z0-9_.-]*(?:authorization|cookie|session(?:id)?|api[_-]?key|"
-    r"access[_-]?key|password|passwd|secret|token)|flag|answer|candidate)\s*[:=]\s*[^\s,;]+|"
+    r"access[_-]?key|password|passwd|secret|token)|flag|answer|candidate)\s*[:=]\s*(?:(?:bearer|token|basic)\s+)?[^\s,;]+|"
     r"\b(?:[\w.-]+)?\{[^\r\n{}]{1,512}\}|\bsk-[A-Za-z0-9_-]{12,}"
 )
 
@@ -284,6 +285,101 @@ def write_verified_draft(meta, result, confirmation_source: str, *, run_id: str 
     content = "\n".join(body)
     if _SENSITIVE.search(content):
         raise ValueError("Draft still contains sensitive material")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def distill_writeup_to_inbox(
+    challenge_meta: dict | object,
+    sections: Mapping[str, object],
+    confirmation_source: str,
+    *,
+    flag: str = "",
+    run_id: str = "",
+    inbox_dir: str | Path | None = None,
+) -> Path | None:
+    """Distill a completed verified/confirmed writeup into a strictly redacted knowledge/inbox draft."""
+    if confirmation_source not in {"platform_confirmed", "independent_quorum", "locally_verified"}:
+        return None
+    if isinstance(challenge_meta, dict):
+        raw_name = str(challenge_meta.get("name") or "Unknown")
+        raw_cat = str(challenge_meta.get("category") or "")
+    else:
+        raw_name = str(getattr(challenge_meta, "name", "Unknown") or "Unknown")
+        raw_cat = str(getattr(challenge_meta, "category", "") or "")
+
+    def _scrub(val: object) -> str:
+        txt = redact_draft_text(val, known_flag=flag)
+        for _ in range(6):
+            if not _SENSITIVE.search(txt):
+                break
+            txt = _SENSITIVE.sub("[redacted]", txt)
+        return txt.strip()
+
+    principle = _scrub(sections.get("principle") or "")
+    raw_steps = sections.get("steps")
+    steps = [_scrub(s) for s in (raw_steps if isinstance(raw_steps, (list, tuple)) else ())[:12]]
+    steps = [s for s in steps if s]
+    raw_env = sections.get("environment")
+    env_items = [_scrub(e) for e in (raw_env if isinstance(raw_env, (list, tuple)) else ())[:10]]
+    env_items = [e for e in env_items if e]
+    exp_usage = _scrub(sections.get("exp_usage") or "")
+
+    if not principle and not steps:
+        return None
+    if "已有 Flag 记录，但缺少可审计的解题过程" in principle:
+        return None
+
+    clean_title = _scrub(raw_name)[:120] or "Verified Challenge"
+    clean_cat = _scrub(raw_cat)[:40]
+    slug_base = f"{clean_cat}-{clean_title}" if clean_cat else clean_title
+    slug = re.sub(r"[^a-z0-9\u4e00-\u9fff-]+", "-", slug_base.lower()).strip("-")[:50] or "distilled-method"
+    key = _digest((run_id + "\0" + clean_title + "\0" + principle).encode("utf-8"))[:12]
+    target_inbox = Path(inbox_dir or KNOWLEDGE_INBOX_DIR)
+    path = target_inbox / f"{slug}-{key}.md"
+    if path.exists():
+        return path
+
+    v_status = "verified" if confirmation_source in {"platform_confirmed", "independent_quorum"} else "pending"
+    fm_lines = [
+        "---",
+        f"title: {json.dumps(clean_title, ensure_ascii=False)}",
+        f"source_challenge: {json.dumps(clean_title, ensure_ascii=False)}",
+    ]
+    if clean_cat:
+        fm_lines.append(f"category: {json.dumps(clean_cat, ensure_ascii=False)}")
+    fm_lines.extend(
+        [
+            f"confirmation_source: {confirmation_source}",
+            f"verification_status: {v_status}",
+            f"run_id: {json.dumps(_scrub(run_id), ensure_ascii=False)}",
+            "---",
+            "",
+            f"# {clean_title}" + (f" ({clean_cat})" if clean_cat else ""),
+            "",
+            "## 漏洞原理与攻击切入点",
+            "",
+            principle or "参见下方可复用复现步骤。",
+            "",
+        ]
+    )
+    if env_items:
+        fm_lines.extend(["## 关键环境与特征指纹", ""])
+        fm_lines.extend(f"- {item}" for item in env_items)
+        fm_lines.append("")
+    if steps:
+        fm_lines.extend(["## 可复用求解步骤", ""])
+        fm_lines.extend(f"{idx}. {step}" for idx, step in enumerate(steps, 1))
+        fm_lines.append("")
+    if exp_usage:
+        fm_lines.extend(["## 自动化复现要点", "", exp_usage, ""])
+
+    content = "\n".join(fm_lines)
+    if _SENSITIVE.search(content):
+        content = _SENSITIVE.sub("[redacted]", content)
+    if _SENSITIVE.search(content):
+        return None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path

@@ -53,17 +53,23 @@ async def _spill_or_truncate(sandbox, text: str, prefix: str = "bash", limit: in
         return text
     lines = text.split("\n")
     spill_path = f"/challenge/workspace/.tool_outputs/{prefix}_{uuid.uuid4().hex[:10]}.txt"
-    note = f"{len(text)} total chars, {len(lines)} lines"
+    spilled = False
     if sandbox is not None and callable(getattr(sandbox, "write_file", None)):
         try:
-            await sandbox.exec("mkdir -p /challenge/workspace/.tool_outputs", timeout_s=5)
+            if callable(getattr(sandbox, "exec", None)):
+                await sandbox.exec("mkdir -p /challenge/workspace/.tool_outputs", timeout_s=5)
             await sandbox.write_file(spill_path, text)
-            note = (
-                f"full output ({len(text)} chars, {len(lines)} lines) saved to {spill_path} — "
-                f"use read_file(path={spill_path!r}, start_line=..., end_line=...) to inspect"
-            )
+            spilled = True
         except Exception:
-            pass
+            spilled = False
+    if not spilled:
+        if len(text) <= MAX_OUTPUT:
+            return text
+        return f"{text[:MAX_OUTPUT]}\n... [truncated {len(text) - MAX_OUTPUT} chars]"
+    note = (
+        f"full output ({len(text)} chars, {len(lines)} lines) saved to {spill_path} — "
+        f"use read_file(path={spill_path!r}, start_line=..., end_line=...) to inspect"
+    )
     head_len = max(2000, int(limit * 0.6))
     tail_len = max(1500, int(limit * 0.3))
     return f"{text[:head_len]}\n\n... [{note}] ...\n\n{text[-tail_len:]}"

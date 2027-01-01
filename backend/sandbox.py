@@ -484,8 +484,10 @@ class DockerSandbox:
             full_target = target
         else:
             full_target = PurePosixPath("/challenge/workspace") / target
-        parent = str(full_target.parent)
-        if parent not in {"/", "/challenge", "/challenge/workspace"}:
+        parent = full_target.parent.as_posix()
+        if parent not in {"/", "/challenge", "/challenge/workspace"} and callable(
+            getattr(self._container, "exec", None)
+        ):
             import shlex
 
             await self.exec(f"mkdir -p {shlex.quote(parent)}", timeout_s=10)
@@ -516,48 +518,55 @@ class DockerSandbox:
 
     async def stop(self) -> None:
         global _capacity_in_use
-        try:
-            if self._container:
-                try:
-                    await self._container.delete(force=True)
-                except aiodocker.exceptions.DockerError as exc:
-                    if exc.status != 404:
-                        logger.warning("Could not remove sandbox container: %s", exc)
-                except Exception:
-                    logger.warning("Could not remove sandbox container", exc_info=True)
-                finally:
-                    self._container = None
-                    if self._tracked:
-                        await _track_stop()
-                        self._tracked = False
-        finally:
+        removed = True
+        if self._container:
+            removed = False
             try:
-                if self._capacity is not None:
-                    self._capacity.release()
-                    self._capacity = None
-                    _capacity_in_use = max(0, _capacity_in_use - 1)
-            finally:
-                if self._docker:
-                    try:
-                        await self._docker.close()
-                    except Exception:
-                        pass
-                    self._docker = None
+                await self._container.delete(force=True)
+                removed = True
+            except aiodocker.exceptions.DockerError as exc:
+                if exc.status == 404:
+                    removed = True
+                else:
+                    logger.warning("Could not remove sandbox container: %s", exc)
+            except Exception:
+                logger.warning("Could not remove sandbox container", exc_info=True)
+            if removed:
+                self._container = None
+                if self._tracked:
+                    await _track_stop()
+                    self._tracked = False
 
-                if self.workspace_dir:
-                    import shutil
+        if not removed:
+            return
 
-                    try:
-                        shutil.rmtree(self.workspace_dir, ignore_errors=True)
-                    except Exception:
-                        pass
-                    self.workspace_dir = ""
-                if self._empty_distfiles_dir:
-                    import shutil
+        try:
+            if self._capacity is not None:
+                self._capacity.release()
+                self._capacity = None
+                _capacity_in_use = max(0, _capacity_in_use - 1)
+        finally:
+            if self._docker:
+                try:
+                    await self._docker.close()
+                except Exception:
+                    pass
+                self._docker = None
 
-                    try:
-                        shutil.rmtree(self._empty_distfiles_dir, ignore_errors=True)
-                    except Exception:
-                        pass
-                    self._empty_distfiles_dir = ""
+            if self.workspace_dir:
+                import shutil
+
+                try:
+                    shutil.rmtree(self.workspace_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                self.workspace_dir = ""
+            if self._empty_distfiles_dir:
+                import shutil
+
+                try:
+                    shutil.rmtree(self._empty_distfiles_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                self._empty_distfiles_dir = ""
         logger.info("Sandbox stopped")

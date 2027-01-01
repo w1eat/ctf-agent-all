@@ -94,7 +94,7 @@ _UNIFIED_SOLVER_COMPLETION_ADDENDUM = """
 - **Large outputs & files**: Oversized `bash` outputs automatically spill to `/challenge/workspace/.tool_outputs/`; inspect them with `read_file(path, start_line=..., end_line=...)`.
 - **Interactive debugging**: Use `pty_start` / `pty_write` / `pty_read` / `pty_close` (tmux) for `gdb`, interactive `nc`, or stateful REPLs.
 - **On-demand guidance**: Call `load_ctf_skill(domain)` for domain checklists and `search_analysis_tools(query)` when MCP servers (IDA/JADX/Kali/REA) are attached.
-- **Candidate verification (`verify_candidate`)**: Write `data_flow_path` (e.g. `/challenge/workspace/data_flow.json`) as a JSON array where EVERY element has exact fields `{"name": "...", "source": "...", "location": "...", "status": "observed"}`, pass `role="delivery"`, `kind="local"` (or `"independent"`), and a real `command` that exits 0 and prints the exact candidate flag.
+- **Candidate verification (`verify_candidate`)**: Pass `data_flow=[{"name": "...", "source": "...", "location": "...", "status": "observed"}]` directly inline (or `data_flow_path` to a JSON file in `/challenge/workspace/`), together with `role="delivery"`, `kind="local"` (or `"independent"`), and a real `command` that exits 0 and prints the exact candidate flag.
 - **Completion (`finish_attempt`)**: When done (confirmed flag, verified candidate, blocked, or wrapping up with concrete findings), call `finish_attempt(...)` with structured fields (`outcome`, `flag`, `method`, `evidence`, `solution_steps`, `exp_paths`, `exp_run_command`, `artifact_paths`, `findings_summary`).
 """
 
@@ -307,18 +307,35 @@ def _build_unified_solver_tool_schemas(deps: SolverDeps) -> list[dict[str, Any]]
             "description": (
                 "Run the runtime-owned end-to-end verifier on a candidate flag. "
                 "Requires role='delivery', kind='local' or 'independent', a non-trivial command that exits 0 and outputs the exact flag, "
-                "and data_flow_path pointing to a JSON array in /challenge/workspace/ where every item has exact keys: "
+                "and either inline data_flow (preferred, saves a write_file step) or data_flow_path pointing to a JSON array where every item has exact keys: "
                 "[{\"name\": \"<step>\", \"source\": \"<observed source>\", \"location\": \"<url or file>\", \"status\": \"observed\"}]."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "flag": {"type": "string", "description": "Exact candidate flag string to verify."},
+                    "data_flow": {
+                        "type": "array",
+                        "description": (
+                            "Preferred: inline JSON array of observed derivation steps (eliminates writing a separate file). "
+                            "Every item MUST have non-empty strings name, source, location, and status='observed'."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "source": {"type": "string"},
+                                "location": {"type": "string"},
+                                "status": {"type": "string", "enum": ["observed"]},
+                            },
+                            "required": ["name", "source", "location", "status"],
+                        },
+                    },
                     "data_flow_path": {
                         "type": "string",
                         "description": (
-                            "Absolute container path (e.g. /challenge/workspace/data_flow.json) to a JSON array of objects, "
-                            "each with required non-empty strings: name, source, location, and status='observed'."
+                            "Optional if data_flow is provided inline: absolute container path (e.g. /challenge/workspace/data_flow.json) "
+                            "to a JSON array of observed step objects."
                         ),
                     },
                     "command": {"type": "string", "description": "Real exploit/repro command that exits 0 and prints the exact flag (never plain echo)."},
@@ -327,7 +344,7 @@ def _build_unified_solver_tool_schemas(deps: SolverDeps) -> list[dict[str, Any]]
                     "kind": {"type": "string", "enum": ["local", "independent"], "default": "local"},
                     "timeout_seconds": {"type": "integer", "default": 120},
                 },
-                "required": ["flag", "data_flow_path", "command"],
+                "required": ["flag", "command"],
             },
         },
         {
@@ -582,6 +599,7 @@ class UnifiedSolver:
         self.analysis_gateway = analysis_gateway
         self.role = ""
         self.agent_roster = ""
+        self.assigned_hypothesis = ""
         self.cancel_event = cancel_event or asyncio.Event()
         self._owns_sandbox = owns_sandbox if owns_sandbox is not None else (sandbox is None)
         self._brain_override = brain_override
@@ -638,6 +656,7 @@ class UnifiedSolver:
         self._guidance_inbox_path: Path | None = (
             Path(".runtime") / "solver_guidance" / f"{self.run_id}.jsonl" if self.run_id else None
         )
+        self._live_transcript_path: Path | None = None
         self._guidance_offset: int = 0
         self._consecutive_loop_warns: int = 0
         self._consecutive_infra_errors: int = 0
@@ -676,6 +695,71 @@ class UnifiedSolver:
         except OSError:
             pass
 
+    def _append_live_transcript(
+        self,
+        *,
+        step: int,
+        tool: str,
+        args: dict[str, Any],
+        result: str,
+    ) -> None:
+        """Persist per-step structured tool calls & outputs immediately for mid-run Coordinator inspection."""
+        if self._live_transcript_path is None:
+            return
+        try:
+            self._live_transcript_path.parent.mkdir(parents=True, exist_ok=True)
+            rec = {
+                "ts": time.time(),
+                "run_id": self.run_id,
+                "challenge": self.meta.name,
+                "agent": self.agent_id,
+                "model": self.model_id,
+                "step": step,
+                "role": "tool",
+                "tool": tool,
+                "args": args,
+                "content": result[:6000],
+            }
+            with self._live_transcript_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass
+
+    def _guidance_matches_solver(self, rec: dict[str, Any]) -> bool:
+        """Check whether a guidance inbox record applies to this specific challenge and solver instance."""
+        target_ch = str(rec.get("challenge") or "").strip().replace("\\", "/").strip("/")
+        if target_ch and target_ch.lower() not in {"*", "all"}:
+            target_ch_low = target_ch.lower()
+            target_ch_leaf = Path(target_ch).name.lower()
+            ch_dir_norm = str(self.challenge_dir or "").replace("\\", "/").strip("/")
+            ch_candidates = {
+                str(self.meta.name or "").strip().lower(),
+                Path(ch_dir_norm).name.lower() if ch_dir_norm else "",
+                ch_dir_norm.lower(),
+            }
+            ch_candidates.discard("")
+            if target_ch_low not in ch_candidates and target_ch_leaf not in ch_candidates:
+                return False
+
+        target_ag = str(rec.get("target_agent") or rec.get("agent") or "").strip()
+        if target_ag and target_ag.lower() not in {"*", "all"}:
+            target_ag_low = target_ag.lower()
+            ag_candidates = {
+                str(self.agent_id or "").strip().lower(),
+                str(self.model_spec or "").strip().lower(),
+                str(self.model_id or "").strip().lower(),
+                str(self.agent_name or "").strip().lower(),
+                str(self.role or "").strip().lower(),
+            }
+            ag_candidates.discard("")
+            matched_agent = target_ag_low in ag_candidates
+            if not matched_agent and target_ag_low.startswith("#"):
+                matched_agent = str(self.agent_id or "").strip().lower().endswith(target_ag_low)
+            if not matched_agent:
+                return False
+
+        return True
+
     def _drain_coordinator_guidance(self) -> list[dict[str, Any]]:
         """Read any new mid-run guidance messages appended by the Coordinator or operator UI."""
         if self._guidance_inbox_path is None or not self._guidance_inbox_path.is_file():
@@ -694,7 +778,11 @@ class UnifiedSolver:
                     continue
                 try:
                     parsed = json.loads(ln_s)
-                    if isinstance(parsed, dict) and str(parsed.get("message") or "").strip():
+                    if (
+                        isinstance(parsed, dict)
+                        and str(parsed.get("message") or "").strip()
+                        and self._guidance_matches_solver(parsed)
+                    ):
                         items.append(parsed)
                 except json.JSONDecodeError:
                     continue
@@ -832,8 +920,15 @@ class UnifiedSolver:
         )
         spill_prefix = "/challenge/workspace/.tool_outputs" if self.deps.workspace_dir else ".runtime/tool_outputs"
         safe_run_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", self.run_id or self.meta.name).strip("_") or "run"
-        safe_model_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", self.model_id).strip("_") or "model"
-        archive_file = Path(".runtime") / "transcripts" / f"solver_{safe_run_tag}_{safe_model_tag}.jsonl"
+        safe_agent_tag = (
+            re.sub(r"[^A-Za-z0-9._-]+", "_", self.agent_id or self.model_id).strip("_") or "model"
+        )
+        archive_file = Path(".runtime") / "transcripts" / f"solver_{safe_run_tag}_{safe_agent_tag}.jsonl"
+        self._live_transcript_path = (
+            Path(".runtime") / "transcripts" / f"live_{safe_run_tag}_{safe_agent_tag}.jsonl"
+            if self.run_id
+            else None
+        )
 
         async def _post_tool_hook(
             name: str,
@@ -927,6 +1022,7 @@ class UnifiedSolver:
             out = await self._dispatch_tool(name, args)
         out_str = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
         self.tracer.tool_result(name, out_str, step)
+        self._append_live_transcript(step=step, tool=name, args=args, result=out_str)
 
         arg_val = (
             args.get("command")
@@ -1090,6 +1186,8 @@ class UnifiedSolver:
                 verifier_name=str(args.get("verifier_name") or "end-to-end"),
                 kind=str(args.get("kind") or "local"),
                 timeout_seconds=int(args.get("timeout_seconds") or 120),
+                data_flow=args.get("data_flow"),
+                sandbox=self.deps.sandbox,
             )
         if name == "assign_experiment":
             assign = getattr(self.deps, "assign_experiment", None)
@@ -1320,15 +1418,28 @@ class UnifiedSolver:
             return self._step_count - steps_before, max(0.0, cost_now - cost_before)
 
         self._messages = sanitize_messages(self._messages)
+        hyp_block = ""
+        if not self._messages and self.assigned_hypothesis.strip():
+            hyp_text = self.assigned_hypothesis.strip()
+            hyp_block = (
+                "\n\n<assigned_hypothesis>\n"
+                "[Orthogonal Swarm Assignment — Step 0 Primary Direction]\n"
+                f"{hyp_text}\n"
+                "Prioritize testing and confirming/falsifying this specific attack hypothesis first so sibling solvers "
+                "do not duplicate identical initial recon. Share concrete observations via `report_experiment`, and pivot "
+                "cleanly if direct evidence contradicts this hypothesis.\n"
+                "</assigned_hypothesis>"
+            )
+            self.tracer.event("assigned_hypothesis", hypothesis=hyp_text[:300], agent=self.agent_id)
         if not self._messages and self._pending_bump_insights:
             user_prompt = (
                 "Solve this CTF challenge.\n\n"
                 "Additional context and instructions for this attempt:\n\n"
-                f"{self._pending_bump_insights}"
+                f"{self._pending_bump_insights}{hyp_block}"
             )
             self._pending_bump_insights = None
         elif not self._messages:
-            user_prompt = "Solve this CTF challenge."
+            user_prompt = f"Solve this CTF challenge.{hyp_block}"
         elif self._pending_bump_insights:
             user_prompt = (
                 "Your previous attempt did not find the flag. Here are insights from sibling agents:\n\n"

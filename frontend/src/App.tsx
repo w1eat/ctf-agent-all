@@ -325,7 +325,7 @@ export function App() {
             <span className="badge badge-slate" style={{ marginLeft: 'auto', fontSize: '0.67rem' }}>
               {runtimeSettings.agent_mode === 'swarm_race'
                 ? 'swarm'
-                : runtimeSettings.agent_mode === 'plan'
+                : runtimeSettings.agent_mode === 'plan' || runtimeSettings.agent_mode === 'parallel'
                   ? 'plan'
                   : 'auto'}
             </span>

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, KeyRound, Play, Radio, RefreshCw, Send, Square, Terminal } from 'lucide-react';
-import { api } from '../api';
+import { api, buildAuthedUrl } from '../api';
 import { AgentProfile, ChallengeSummary, SolveJob } from '../types';
 
 interface Props {
@@ -34,6 +34,7 @@ export function SolveWorkbenchPage({
   const [modelsText, setModelsText] = useState(
     (settings?.default_models || availableModels.slice(0, 2)).join(', '),
   );
+  const [hypothesesText, setHypothesesText] = useState('');
   const [typesText, setTypesText] = useState('');
   const [needLogin, setNeedLogin] = useState(false);
   const [allowSubmit, setAllowSubmit] = useState(false);
@@ -55,6 +56,8 @@ export function SolveWorkbenchPage({
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [waitingLogin, setWaitingLogin] = useState(false);
   const [opMsg, setOpMsg] = useState('');
+  const [targetChallenge, setTargetChallenge] = useState('');
+  const [targetAgent, setTargetAgent] = useState('');
   const [opFeedback, setOpFeedback] = useState('');
 
   useEffect(() => {
@@ -73,7 +76,9 @@ export function SolveWorkbenchPage({
     if (!selectedRunId) return;
     setLiveLogs([]);
     setWaitingLogin(false);
-    const es = new EventSource(`/api/jobs/${encodeURIComponent(selectedRunId)}/events`);
+    setTargetChallenge('');
+    setTargetAgent('');
+    const es = new EventSource(buildAuthedUrl(`/api/jobs/${encodeURIComponent(selectedRunId)}/events`));
     es.addEventListener('job_snapshot', (ev: MessageEvent) => {
       try {
         const d = JSON.parse(ev.data);
@@ -114,6 +119,10 @@ export function SolveWorkbenchPage({
         .split(/[,\s]/)
         .map((s: string) => s.trim())
         .filter(Boolean);
+      const initial_hypotheses = hypothesesText
+        .split(/\r?\n/)
+        .map((s: string) => s.trim())
+        .filter(Boolean);
       const res = await api.startJob({
         mode,
         challenge: mode === 'single' ? challenge : '',
@@ -124,12 +133,13 @@ export function SolveWorkbenchPage({
         coordinator_full_access: mode === 'coordinator' ? fullAccess : null,
         writeup_model: writeupModel.trim(),
         models,
+        initial_hypotheses: mode === 'single' ? initial_hypotheses : [],
         challenge_types,
         max_challenges: Number(maxChallenges) || 4,
         max_preparations: Number(maxPreps) || 4,
         resume_run: mode === 'coordinator' ? resumeRun.trim() : '',
-        login: mode === 'coordinator' && platform === 'auto' ? needLogin : false,
-        allow_submit: mode === 'coordinator' ? allowSubmit : false,
+        login: (mode === 'coordinator' || allowSubmit) && platform === 'auto' ? needLogin : false,
+        allow_submit: allowSubmit,
         verbose,
       });
       onRefresh();
@@ -177,19 +187,41 @@ export function SolveWorkbenchPage({
 
         <div className="grid-3" style={{ marginBottom: 12 }}>
           {mode === 'single' ? (
-            <div>
-              <label className="field-label">目标题目</label>
-              <select className="select" value={challenge} onChange={(e) => setChallenge(e.target.value)}>
-                {challenges.map((c) => {
-                  const val = c.rel_path || c.dir_name;
-                  return (
-                    <option key={val} value={val}>
-                      [{c.category}] {c.name} ({c.state})
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
+            <>
+              <div>
+                <label className="field-label">目标题目</label>
+                <select className="select" value={challenge} onChange={(e) => setChallenge(e.target.value)}>
+                  {challenges.map((c) => {
+                    const val = c.rel_path || c.dir_name;
+                    return (
+                      <option key={val} value={val}>
+                        [{c.category}] {c.name} ({c.state})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              {allowSubmit && (
+                <>
+                  <div>
+                    <label className="field-label">提交平台模式</label>
+                    <select className="select" value={platform} onChange={(e) => setPlatform(e.target.value as any)}>
+                      <option value="auto">auto (Playwright 浏览器自动提交)</option>
+                      <option value="local">local (仅本地复验不连平台)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label">靶场 / 平台 URL</label>
+                    <input
+                      className="input"
+                      value={platformUrl}
+                      onChange={(e) => setPlatformUrl(e.target.value)}
+                      placeholder="https://ctf.example.com"
+                    />
+                  </div>
+                </>
+              )}
+            </>
           ) : (
             <>
               <div>
@@ -242,6 +274,20 @@ export function SolveWorkbenchPage({
               placeholder="pwn, reverse, web"
             />
           </div>
+          {mode === 'single' && (
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label className="field-label">
+                Swarm Race 第 0 步正交假设分流（可选，每行一条，按顺序分配给上方各并发模型实例）
+              </label>
+              <textarea
+                className="textarea"
+                rows={2}
+                value={hypothesesText}
+                onChange={(e) => setHypothesesText(e.target.value)}
+                placeholder={"第 1 行分配给实例 #1：如重点审计 /api/import 反序列化与 XXE...\n第 2 行分配给实例 #2：如重点排查 JWT 密钥伪造与鉴权绕过..."}
+              />
+            </div>
+          )}
         </div>
 
         {/* Collapsible Advanced Options */}
@@ -327,32 +373,32 @@ export function SolveWorkbenchPage({
         </div>
 
         <div className="row-flex" style={{ justifyContent: 'space-between' }}>
-          {mode === 'coordinator' ? (
-            <div className="row-flex" style={{ gap: 14 }}>
-              {platform === 'auto' && (
-                <label className="row-flex" style={{ gap: 6, fontSize: '0.84rem', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={needLogin}
-                    onChange={(e) => setNeedLogin(e.target.checked)}
-                  />
-                  首次浏览器登录弹窗（登录完可在下方一键点继续）
-                </label>
-              )}
+          <div className="row-flex" style={{ gap: 14 }}>
+            {(mode === 'coordinator' || allowSubmit) && platform === 'auto' && (
               <label className="row-flex" style={{ gap: 6, fontSize: '0.84rem', cursor: 'pointer' }}>
                 <input
                   type="checkbox"
-                  checked={allowSubmit}
-                  onChange={(e) => setAllowSubmit(e.target.checked)}
+                  checked={needLogin}
+                  onChange={(e) => setNeedLogin(e.target.checked)}
                 />
-                允许向比赛平台自动提交 Flag（默认仅演练）
+                首次浏览器登录弹窗（登录完可在下方一键点继续）
               </label>
-            </div>
-          ) : (
-            <span style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-              单题模式运行在本地安全演练模式，自动收集证据并生成中文题解
-            </span>
-          )}
+            )}
+            <label className="row-flex" style={{ gap: 6, fontSize: '0.84rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={allowSubmit}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAllowSubmit(checked);
+                  if (checked && mode === 'single' && platform === 'local') {
+                    setPlatform('auto');
+                  }
+                }}
+              />
+              允许向比赛平台自动提交 Flag（默认仅本地演练复验）
+            </label>
+          </div>
           <button className="btn btn-primary" disabled={launching} onClick={handleLaunch}>
             <Play size={14} /> {launching ? '启动中...' : '立即启动求解'}
           </button>
@@ -457,6 +503,36 @@ export function SolveWorkbenchPage({
 
           {selectedJob && selectedJob.running && (
             <div>
+              <div className="row-flex" style={{ gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                {selectedJob.mode !== 'single' && (
+                  <input
+                    className="input"
+                    style={{ width: 210, fontSize: '0.8rem', padding: '5px 8px' }}
+                    value={targetChallenge}
+                    onChange={(e) => setTargetChallenge(e.target.value)}
+                    placeholder="定向题目名（留空发给总协调器）"
+                  />
+                )}
+                <input
+                  className="input"
+                  list={`solver-agent-opts-${selectedJob.run_id}`}
+                  style={{ width: 240, fontSize: '0.8rem', padding: '5px 8px' }}
+                  value={targetAgent}
+                  onChange={(e) => setTargetAgent(e.target.value)}
+                  placeholder="定向子代理/模型（留空广播全部）"
+                />
+                <datalist id={`solver-agent-opts-${selectedJob.run_id}`}>
+                  {(() => {
+                    const rawModels: string[] = selectedJob.models || [];
+                    const counts: Record<string, number> = {};
+                    for (const m of rawModels) counts[m] = (counts[m] || 0) + 1;
+                    return rawModels.map((m, idx) => {
+                      const aid = counts[m] > 1 ? `${m}#solver-${idx + 1}` : m;
+                      return <option key={aid} value={aid} />;
+                    });
+                  })()}
+                </datalist>
+              </div>
               <div className="row-flex" style={{ gap: 8 }}>
                 <input
                   className="input"
@@ -464,8 +540,8 @@ export function SolveWorkbenchPage({
                   value={opMsg}
                   onChange={(e) => setOpMsg(e.target.value)}
                   placeholder={
-                    selectedJob.mode === 'single'
-                      ? '向运行中的 Solver 实时注入纠偏指导（不杀进程，立即进入下一步上下文）...'
+                    selectedJob.mode === 'single' || targetChallenge.trim() || targetAgent.trim()
+                      ? '向运行中的目标 Solver 实时注入纠偏指导（不杀进程，不串扰其他并发分支）...'
                       : '向运行中的 Coordinator 实时注入 Operator 指令（例如：请优先攻克某题 / 跳过某题）...'
                   }
                 />
@@ -474,14 +550,20 @@ export function SolveWorkbenchPage({
                   disabled={!opMsg.trim()}
                   onClick={async () => {
                     try {
-                      const r =
-                        selectedJob.mode === 'single'
-                          ? await api.guideJob(selectedJob.run_id, opMsg.trim())
-                          : await api.messageJob(selectedJob.run_id, opMsg.trim());
+                      const scopeOpts = {
+                        challenge: targetChallenge.trim(),
+                        target_agent: targetAgent.trim(),
+                      };
+                      const isDirectSolverGuide =
+                        selectedJob.mode === 'single' || Boolean(scopeOpts.challenge || scopeOpts.target_agent);
+                      const r = isDirectSolverGuide
+                        ? await api.guideJob(selectedJob.run_id, opMsg.trim(), scopeOpts)
+                        : await api.messageJob(selectedJob.run_id, opMsg.trim());
+                      const scopeLabel = [scopeOpts.challenge, scopeOpts.target_agent].filter(Boolean).join(' / ');
                       setOpFeedback(
                         r.ok
-                          ? selectedJob.mode === 'single'
-                            ? '✅ 已实时注入该 Solver 下一步上下文'
+                          ? isDirectSolverGuide
+                            ? `✅ 已实时注入 Solver 下一步上下文${scopeLabel ? ` (${scopeLabel})` : ''}`
                             : '已成功投递至 Coordinator 收件箱'
                           : r.message || '投递失败',
                       );
@@ -491,7 +573,10 @@ export function SolveWorkbenchPage({
                     }
                   }}
                 >
-                  <Send size={14} /> {selectedJob.mode === 'single' ? '注入指导' : '发送指令'}
+                  <Send size={14} />{' '}
+                  {selectedJob.mode === 'single' || targetChallenge.trim() || targetAgent.trim()
+                    ? '注入指导'
+                    : '发送指令'}
                 </button>
               </div>
             </div>

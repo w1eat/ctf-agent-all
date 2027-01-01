@@ -721,6 +721,35 @@ class WriteupManager:
         target["writeup_sha256"] = digest
         target["planned_sha256"] = None
         target["updated_at"] = _now()
+        if (
+            target["status"] == "complete"
+            and has_method
+            and record.get("confirmation_source") in {"platform_confirmed", "independent_quorum", "locally_verified"}
+            and bool(getattr(self.settings, "auto_distill_knowledge_inbox", True))
+        ):
+            explicit_inbox = str(getattr(self.settings, "knowledge_inbox_dir", "") or "").strip()
+            candidate_ws_knowledge = challenge.resolve().parent.parent / "knowledge"
+            resolved_inbox: Path | None = (
+                Path(explicit_inbox)
+                if explicit_inbox
+                else (candidate_ws_knowledge / "inbox" if candidate_ws_knowledge.is_dir() else None)
+            )
+            if resolved_inbox is not None:
+                try:
+                    from backend.local_knowledge import distill_writeup_to_inbox
+
+                    draft_path = distill_writeup_to_inbox(
+                        record.get("challenge") or {},
+                        sections,
+                        str(record["confirmation_source"]),
+                        flag=str(record.get("flag") or ""),
+                        run_id=str(record.get("run_id") or ""),
+                        inbox_dir=resolved_inbox,
+                    )
+                    if draft_path is not None:
+                        target["knowledge_draft"] = draft_path.name
+                except Exception:
+                    logger.warning("Could not distill writeup into knowledge inbox for %s", challenge, exc_info=True)
         _atomic_json(manifest_path, latest)
 
     def _publish_exp(self, challenge: Path, record: dict[str, Any], *, force: bool) -> tuple[list[Path], str]:

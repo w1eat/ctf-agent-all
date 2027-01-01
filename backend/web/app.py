@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from starlette.applications import Starlette
@@ -70,6 +72,129 @@ from backend.web.tools import (
 )
 from backend.writeup_cli import audit_writeups, run_backfill
 
+_LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_LOCAL_DEV_ORIGINS = {
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+    "http://127.0.0.1:8787",
+    "http://localhost:8787",
+}
+_WRITE_HTTP_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _is_trusted_origin(origin: str, host_header: str) -> bool:
+    orig = origin.strip()
+    if not orig or orig.lower() == "null":
+        return False
+    parsed = urlparse(orig)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    origin_netloc = parsed.netloc.lower()
+    host_norm = host_header.strip().lower()
+    if host_norm and origin_netloc == host_norm:
+        return True
+    if host_norm and ":" not in host_norm:
+        default_port = "443" if parsed.scheme == "https" else "80"
+        if origin_netloc == f"{host_norm}:{default_port}":
+            return True
+    host_only = host_norm.split(":", 1)[0].strip("[]") if host_norm else ""
+    return (not host_only or host_only in _LOOPBACK_HOSTNAMES) and orig.rstrip("/").lower() in _LOCAL_DEV_ORIGINS
+
+
+class _CtcoSecurityMiddleware:
+    """Pure-ASGI Origin CSRF protection & optional CTCO_UI_TOKEN authentication without buffering SSE."""
+
+    def __init__(self, app: Any, *, expected_token: str = "") -> None:
+        self.app = app
+        self.expected_token = expected_token.strip()
+
+    @staticmethod
+    async def _send_json(send: Any, status_code: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status_code,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    def _extract_token(self, headers: dict[bytes, str], query_string: str) -> str:
+        tok = headers.get(b"x-ctco-token", "").strip()
+        if tok:
+            return tok
+        auth = headers.get(b"authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        if query_string:
+            qs = parse_qs(query_string, keep_blank_values=False)
+            q_tok = (qs.get("token") or qs.get("ui_token") or [""])[0].strip()
+            if q_tok:
+                return q_tok
+        return ""
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        if not path.startswith("/api/") or method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        hdrs: dict[bytes, str] = {
+            bytes(k).lower(): bytes(v).decode("latin-1", errors="replace")
+            for k, v in (scope.get("headers") or [])
+        }
+        qs_raw = bytes(scope.get("query_string") or b"").decode("latin-1", errors="replace")
+        provided_token = self._extract_token(hdrs, qs_raw)
+        has_valid_token = bool(
+            self.expected_token
+            and provided_token
+            and secrets.compare_digest(provided_token, self.expected_token)
+        )
+
+        # 1. Optional CTCO_UI_TOKEN authentication across all /api/* endpoints
+        if self.expected_token and not has_valid_token:
+            await self._send_json(
+                send,
+                401,
+                {
+                    "ok": False,
+                    "auth_required": True,
+                    "error": "访问受限：需要有效的 CTCO_UI_TOKEN 口令",
+                },
+            )
+            return
+
+        # 2. Cross-Origin / Cross-Site CSRF guard on state-changing API requests
+        if method in _WRITE_HTTP_METHODS and not has_valid_token:
+            sec_fetch_site = hdrs.get(b"sec-fetch-site", "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                await self._send_json(
+                    send,
+                    403,
+                    {"ok": False, "error": "已拦截跨站写请求 (Sec-Fetch-Site: cross-site)"},
+                )
+                return
+            origin = hdrs.get(b"origin", "").strip()
+            if origin and not _is_trusted_origin(origin, hdrs.get(b"host", "")):
+                await self._send_json(
+                    send,
+                    403,
+                    {"ok": False, "error": f"已拦截非同源写请求 (Origin: {origin})"},
+                )
+                return
+
+        await self.app(scope, receive, send)
+
 
 async def _json_body(request: Request) -> dict[str, Any]:
     raw = await request.body()
@@ -88,10 +213,14 @@ def create_app(
     repo_root: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     allow_local_exec: bool | None = None,
+    ui_token: str | None = None,
 ) -> Starlette:
     root = (repo_root or Path.cwd()).resolve()
     ledger = store or WebUIStore(root / DEFAULT_WEB_DB_PATH)
     job_mgr = SolveJobManager(store=ledger, repo_root=root)
+    resolved_ui_token = (
+        ui_token if ui_token is not None else os.environ.get("CTCO_UI_TOKEN", "")
+    ).strip()
     if allow_local_exec is None:
         allow_local_exec = os.environ.get("CTCO_DISABLE_LOCAL_EXEC", "").strip().lower() not in {"1", "true", "yes"}
     chat_agent = CtfOperatorChatAgent(
@@ -204,7 +333,8 @@ def create_app(
             {
                 "ok": True,
                 "service": "ctf-agent-ui",
-                "version": "3.0.0",
+                "version": "4.1.0",
+                "auth_enabled": bool(resolved_ui_token),
                 "environment": {
                     "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
                     "docker_available": bool(shutil.which("docker")),
@@ -797,6 +927,9 @@ def create_app(
                 browser_profile=str(body.get("browser_profile") or ""),
                 image=str(body.get("image") or ""),
                 models=[str(m) for m in (body.get("models") or rt.default_models)],
+                initial_hypotheses=[
+                    str(h).strip() for h in (body.get("initial_hypotheses") or []) if str(h).strip()
+                ],
                 coordinator=str(body.get("coordinator") or rt.default_coordinator),
                 coordinator_model=str(body.get("coordinator_model") or ""),
                 coordinator_full_access=body.get("coordinator_full_access"),
@@ -847,9 +980,29 @@ def create_app(
         msg_text = str(body.get("message") or body.get("guidance") or "").strip()
         if not msg_text:
             return JSONResponse({"error": "message is required"}, status_code=400)
+        target_ch = str(body.get("challenge") or "").strip()
+        target_ag = str(body.get("target_agent") or body.get("agent") or "").strip()
         job = job_mgr.get_job(run_id)
         if job and job.get("mode") == "single":
-            return JSONResponse(job_mgr.send_solver_guidance(run_id, msg_text, sender="operator"))
+            return JSONResponse(
+                job_mgr.send_solver_guidance(
+                    run_id,
+                    msg_text,
+                    sender="operator",
+                    challenge=target_ch,
+                    target_agent=target_ag,
+                )
+            )
+        if target_ch or target_ag:
+            return JSONResponse(
+                job_mgr.send_solver_guidance(
+                    run_id,
+                    msg_text,
+                    sender="operator",
+                    challenge=target_ch,
+                    target_agent=target_ag,
+                )
+            )
         return JSONResponse(await job_mgr.send_operator_message(run_id, msg_text))
 
     async def guide_job_ep(req: Request) -> JSONResponse:
@@ -858,7 +1011,17 @@ def create_app(
         guidance = str(body.get("guidance") or body.get("message") or "").strip()
         if not guidance:
             return JSONResponse({"error": "guidance is required"}, status_code=400)
-        return JSONResponse(job_mgr.send_solver_guidance(run_id, guidance, sender="operator"))
+        target_ch = str(body.get("challenge") or "").strip()
+        target_ag = str(body.get("target_agent") or body.get("agent") or "").strip()
+        return JSONResponse(
+            job_mgr.send_solver_guidance(
+                run_id,
+                guidance,
+                sender="operator",
+                challenge=target_ch,
+                target_agent=target_ag,
+            )
+        )
 
     async def confirm_login_job_ep(req: Request) -> JSONResponse:
         run_id = req.path_params["run_id"]
@@ -1180,11 +1343,33 @@ def create_app(
                 {
                     "id": "sandbox",
                     "name": "Docker 沙箱镜像",
-                    "ok": bool(sandbox_info.get("image_ready")),
+                    "ok": bool(
+                        sandbox_info.get("image_ready")
+                        or (sandbox_info.get("engine_running") and sandbox_info.get("image_present"))
+                    ),
                     "detail": (
-                        f"镜像 {sandbox_info.get('image')} 就绪"
-                        if sandbox_info.get("image_ready")
-                        else str(sandbox_info.get("message") or "Docker 或沙箱镜像未就绪")
+                        (
+                            f"镜像 {sandbox_info.get('image_name') or sandbox_info.get('image') or env_cfg.sandbox_image} 就绪"
+                            + (
+                                f" ({sandbox_info['image_size_gib']} GiB)"
+                                if sandbox_info.get("image_size_gib")
+                                else ""
+                            )
+                        )
+                        if (
+                            sandbox_info.get("image_ready")
+                            or (sandbox_info.get("engine_running") and sandbox_info.get("image_present"))
+                        )
+                        else str(
+                            sandbox_info.get("error")
+                            or sandbox_info.get("message")
+                            or (
+                                f"Docker 已运行 (v{sandbox_info.get('engine_version')})，但沙箱镜像 "
+                                f"{sandbox_info.get('image_name') or env_cfg.sandbox_image} 尚未构建"
+                                if sandbox_info.get("engine_running")
+                                else "Docker 或沙箱镜像未就绪"
+                            )
+                        )
                     ),
                 },
                 {
@@ -1302,18 +1487,12 @@ def create_app(
     middleware = [
         Middleware(
             CORSMiddleware,
-            allow_origins=[
-                "http://127.0.0.1:5173",
-                "http://localhost:5173",
-                "http://127.0.0.1:4173",
-                "http://localhost:4173",
-                "http://127.0.0.1:8787",
-                "http://localhost:8787",
-            ],
+            allow_origins=sorted(_LOCAL_DEV_ORIGINS),
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
-        )
+        ),
+        Middleware(_CtcoSecurityMiddleware, expected_token=resolved_ui_token),
     ]
 
     @asynccontextmanager

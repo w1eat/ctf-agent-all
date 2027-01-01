@@ -122,13 +122,20 @@ def resolve_model(spec: str, settings: Settings) -> Model:
                 profile=_deepseek_profile(model_id),
             )
         case "openai":
-            if not settings.base_url:
-                raise ValueError("BASE_URL is required for the generic openai provider")
+            resolved_base = settings.base_url or "https://api.openai.com/v1"
             return OpenAIChatModel(
                 model_id,
                 provider=OpenAIProvider(
-                    base_url=settings.base_url,
+                    base_url=resolved_base,
                     api_key=settings.api_key or settings.openai_api_key,
+                ),
+            )
+        case "ollama":
+            return OpenAIChatModel(
+                model_id,
+                provider=OpenAIProvider(
+                    base_url=settings.base_url or "http://127.0.0.1:11434/v1",
+                    api_key=settings.api_key or "ollama",
                 ),
             )
         case "zen":
@@ -139,7 +146,7 @@ def resolve_model(spec: str, settings: Settings) -> Model:
                     api_key=settings.opencode_zen_api_key,
                 ),
             )
-        case "google":
+        case "google" | "gemini":
             return GoogleModel(
                 model_id,
                 provider=GoogleProvider(api_key=settings.gemini_api_key),

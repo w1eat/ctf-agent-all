@@ -25,7 +25,7 @@ CANONICAL_MODE_MAP: dict[str, str] = {
     "expert": "auto",
     "team": "auto",
     "swarm_race": "swarm_race",
-    "parallel": "swarm_race",
+    "parallel": "plan",
     "plan": "plan",
 }
 

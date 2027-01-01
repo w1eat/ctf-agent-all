@@ -17,7 +17,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, buildAuthedUrl } from '../api';
 import { SolveJob } from '../types';
 
 export interface InspectorOperation {
@@ -103,6 +103,8 @@ export function AgentInspectorDrawer({
   const [solverEvents, setSolverEvents] = useState<any[]>([]);
   const [waitingLogin, setWaitingLogin] = useState(false);
   const [coordMsg, setCoordMsg] = useState('');
+  const [targetChallenge, setTargetChallenge] = useState('');
+  const [targetAgent, setTargetAgent] = useState('');
   const [coordFeedback, setCoordFeedback] = useState('');
   const [jobActionMsg, setJobActionMsg] = useState('');
 
@@ -165,6 +167,8 @@ export function AgentInspectorDrawer({
     setJobLogs([]);
     setSolverEvents([]);
     setWaitingLogin(false);
+    setTargetChallenge('');
+    setTargetAgent('');
     const mergeSolverEvents = (incoming: any[]) => {
       setSolverEvents((prev) => {
         const seen = new Set(prev.map((e) => `${e.ts || ''}_${e.event || ''}_${e.data?.step || ''}_${e.data?.name || ''}`));
@@ -187,7 +191,7 @@ export function AgentInspectorDrawer({
         })
         .catch(() => {});
     }
-    const es = new EventSource(`/api/jobs/${encodeURIComponent(selectedRunId)}/events`);
+    const es = new EventSource(buildAuthedUrl(`/api/jobs/${encodeURIComponent(selectedRunId)}/events`));
     es.addEventListener('job_snapshot', (ev: MessageEvent) => {
       try {
         const d = JSON.parse(ev.data);
@@ -599,9 +603,39 @@ export function AgentInspectorDrawer({
               {selectedJob && selectedJob.running && (
                 <div>
                   <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginBottom: 4 }}>
-                    {selectedJob.mode === 'single'
-                      ? '🧭 实时向运行中 Solver 注入纠偏指导（不杀进程，立即生效）：'
-                      : '实时向 Coordinator 注入 Operator 提示（等价于 ctf-msg）：'}
+                    {selectedJob.mode === 'single' || targetChallenge.trim() || targetAgent.trim()
+                      ? '🧭 实时向运行中目标 Solver 注入纠偏指导（不杀进程，定向隔离防串扰）：'
+                      : '实时向 Coordinator 注入 Operator 提示（或填写下方定向字段直达具体题目/模型）：'}
+                  </div>
+                  <div className="row-flex" style={{ gap: 6, marginBottom: 6, flexWrap: 'wrap' }}>
+                    {selectedJob.mode !== 'single' && (
+                      <input
+                        className="input"
+                        style={{ flex: 1, minWidth: 120, fontSize: '0.75rem', padding: '4px 7px' }}
+                        value={targetChallenge}
+                        onChange={(e) => setTargetChallenge(e.target.value)}
+                        placeholder="定向题目名（可选）"
+                      />
+                    )}
+                    <input
+                      className="input"
+                      list={`drawer-agent-opts-${selectedJob.run_id}`}
+                      style={{ flex: 1, minWidth: 140, fontSize: '0.75rem', padding: '4px 7px' }}
+                      value={targetAgent}
+                      onChange={(e) => setTargetAgent(e.target.value)}
+                      placeholder="定向模型/Agent（留空全部）"
+                    />
+                    <datalist id={`drawer-agent-opts-${selectedJob.run_id}`}>
+                      {(() => {
+                        const rawModels: string[] = selectedJob.models || [];
+                        const counts: Record<string, number> = {};
+                        for (const m of rawModels) counts[m] = (counts[m] || 0) + 1;
+                        return rawModels.map((m, idx) => {
+                          const aid = counts[m] > 1 ? `${m}#solver-${idx + 1}` : m;
+                          return <option key={aid} value={aid} />;
+                        });
+                      })()}
+                    </datalist>
                   </div>
                   <div className="row-flex" style={{ gap: 6 }}>
                     <input
@@ -610,7 +644,7 @@ export function AgentInspectorDrawer({
                       value={coordMsg}
                       onChange={(e) => setCoordMsg(e.target.value)}
                       placeholder={
-                        selectedJob.mode === 'single'
+                        selectedJob.mode === 'single' || targetChallenge.trim() || targetAgent.trim()
                           ? '例如：别再扫目录了，重点测 /api/import 的 XXE 或查源码里的 admin_token...'
                           : '例如：优先尝试 Pwn 题目，先忽略 misc...'
                       }
@@ -621,14 +655,22 @@ export function AgentInspectorDrawer({
                       disabled={!coordMsg.trim()}
                       onClick={async () => {
                         try {
-                          const r =
-                            selectedJob.mode === 'single'
-                              ? await api.guideJob(selectedJob.run_id, coordMsg.trim())
-                              : await api.messageJob(selectedJob.run_id, coordMsg.trim());
+                          const scopeOpts = {
+                            challenge: targetChallenge.trim(),
+                            target_agent: targetAgent.trim(),
+                          };
+                          const isDirectSolverGuide =
+                            selectedJob.mode === 'single' || Boolean(scopeOpts.challenge || scopeOpts.target_agent);
+                          const r = isDirectSolverGuide
+                            ? await api.guideJob(selectedJob.run_id, coordMsg.trim(), scopeOpts)
+                            : await api.messageJob(selectedJob.run_id, coordMsg.trim());
+                          const scopeLabel = [scopeOpts.challenge, scopeOpts.target_agent]
+                            .filter(Boolean)
+                            .join(' / ');
                           setCoordFeedback(
                             r.ok
-                              ? selectedJob.mode === 'single'
-                                ? '✅ 已实时注入该 Solver 下一步上下文'
+                              ? isDirectSolverGuide
+                                ? `✅ 已实时注入目标 Solver 下一步上下文${scopeLabel ? ` (${scopeLabel})` : ''}`
                                 : '已投递给 Coordinator'
                               : r.message || '投递失败',
                           );

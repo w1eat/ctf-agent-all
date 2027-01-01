@@ -679,9 +679,9 @@ export function SettingsPage({
                   },
                 ].map((m) => {
                   const curMode =
-                    settings.agent_mode === 'swarm_race' || settings.agent_mode === 'parallel'
+                    settings.agent_mode === 'swarm_race'
                       ? 'swarm_race'
-                      : settings.agent_mode === 'plan'
+                      : settings.agent_mode === 'plan' || settings.agent_mode === 'parallel'
                         ? 'plan'
                         : 'auto';
                   return (

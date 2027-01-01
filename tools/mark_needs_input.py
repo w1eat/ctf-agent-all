@@ -4,8 +4,9 @@ Usage: python mark_needs_input.py <native_id> [<native_id> ...]
 """
 import sqlite3
 import sys
+from pathlib import Path
 
-DB = r"E:\华为杯\AGENT\ctf-agent\.runtime\challenge_state.sqlite3"
+DB = Path(__file__).resolve().parent.parent / ".runtime" / "challenge_state.sqlite3"
 
 ids = sys.argv[1:]
 if not ids:

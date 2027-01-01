@@ -99,6 +99,7 @@ class LiveSolveJob:
         self.stop_requested = False
         self.waiting_for_login = False
         self.flags_detected: list[str] = []
+        self.latest_flag_challenge: str = str(meta.get("challenge") or "")
         self.notified_flag_keys: set[str] = set()
         self.alerts_sent: list[dict[str, Any]] = []
         self.fatal_error: str = ""
@@ -146,8 +147,19 @@ class LiveSolveJob:
             self.solver_events.append(rec)
             ev_kind = str(payload.get("event") or "")
             raw_ev = payload.get("data")
-            ev_data: dict[str, Any] = raw_ev if isinstance(raw_ev, dict) else {}
+            ev_data: dict[str, Any] = dict(raw_ev) if isinstance(raw_ev, dict) else {}
+            ev_challenge = str(
+                ev_data.get("challenge") or payload.get("challenge") or self.meta.get("challenge") or ""
+            )
+            if ev_challenge and "challenge" not in ev_data:
+                ev_data["challenge"] = ev_challenge
+            if payload.get("agent") and "agent" not in ev_data:
+                ev_data["agent"] = str(payload["agent"])
+            if payload.get("model") and "model" not in ev_data:
+                ev_data["model"] = str(payload["model"])
             if ev_kind in {"flag_confirmed", "solver_finish"} and ev_data.get("flag"):
+                if ev_challenge:
+                    self.latest_flag_challenge = ev_challenge
                 self._record_flag("", exact_flag=str(ev_data["flag"]))
             elif ev_kind == "solver_alert":
                 self.alerts_sent.append(ev_data)
@@ -505,6 +517,7 @@ class SolveJobManager:
         image: str,
         models: list[str],
         coordinator: str,
+        initial_hypotheses: list[str] | None = None,
         coordinator_model: str,
         coordinator_full_access: bool | None,
         writeup_model: str,
@@ -534,7 +547,20 @@ class SolveJobManager:
                 ch_path = Path(challenges_dir) / challenge
             cmd.extend(["--challenge", str(ch_path)])
             cmd.extend(["--run-id", run_id])
-            cmd.append("--no-submit")
+            if allow_submit or (platform and platform != "local"):
+                cmd.extend(["--platform", platform or "local"])
+                if platform_url.strip():
+                    if platform == "ctfd":
+                        cmd.extend(["--ctfd-url", platform_url.strip()])
+                    else:
+                        cmd.extend(["--platform-url", platform_url.strip()])
+                if ctfd_token.strip():
+                    cmd.extend(["--ctfd-token", ctfd_token.strip()])
+                if browser_profile.strip():
+                    cmd.extend(["--browser-profile", browser_profile.strip()])
+                if login:
+                    cmd.append("--login")
+            cmd.append("--submit" if allow_submit else "--no-submit")
         else:
             cmd.extend(["--platform", platform or "local"])
             cmd.extend(["--challenges-dir", challenges_dir or "challenges"])
@@ -568,6 +594,9 @@ class SolveJobManager:
         for m in models:
             if m.strip():
                 cmd.extend(["--models", m.strip()])
+        for hyp in initial_hypotheses or []:
+            if str(hyp).strip():
+                cmd.extend(["--hypothesis", str(hyp).strip()])
         for ct in challenge_types:
             if ct.strip():
                 cmd.extend(["--challenge-type", ct.strip()])
@@ -611,7 +640,7 @@ class SolveJobManager:
                     "run_id": live_job.run_id,
                     "thread_id": str(live_job.meta.get("thread_id") or ""),
                     "affected_threads": affected,
-                    "challenge": str(live_job.meta.get("challenge") or ""),
+                    "challenge": str(live_job.latest_flag_challenge or live_job.meta.get("challenge") or ""),
                     "status": "running",
                     "flags_detected": list(live_job.flags_detected),
                     "latest_flag": flag_line,
@@ -619,12 +648,15 @@ class SolveJobManager:
             )
 
         def _on_live_alert(live_job: LiveSolveJob, alert_data: dict[str, Any]) -> None:
+            alert_challenge = str(
+                alert_data.get("challenge") or live_job.meta.get("challenge") or ""
+            )
             self._notify_job_event(
                 "solver_alert",
                 {
                     "run_id": live_job.run_id,
                     "thread_id": str(live_job.meta.get("thread_id") or ""),
-                    "challenge": str(live_job.meta.get("challenge") or ""),
+                    "challenge": alert_challenge,
                     "status": "running",
                     "alert": alert_data,
                 },
@@ -814,6 +846,7 @@ class SolveJobManager:
         browser_profile: str = "",
         image: str = "",
         models: list[str] | None = None,
+        initial_hypotheses: list[str] | None = None,
         coordinator: str = "claude",
         coordinator_model: str = "",
         coordinator_full_access: bool | None = None,
@@ -892,6 +925,7 @@ class SolveJobManager:
             image=image or env_cfg.sandbox_image,
             models=normalized_models,
             coordinator=resolved_coord,
+            initial_hypotheses=[str(h).strip() for h in (initial_hypotheses or []) if str(h).strip()],
             coordinator_model=resolved_coord_model,
             coordinator_full_access=coordinator_full_access,
             writeup_model=writeup_model or env_cfg.writeup_model_spec,
@@ -914,7 +948,7 @@ class SolveJobManager:
             "thread_id": thread_id,
             "mode": mode,
             "challenge": challenge,
-            "platform": platform if mode != "single" else "local",
+            "platform": (platform or "local") if (mode != "single" or allow_submit or platform != "local") else "local",
             "models": list(normalized_models),
             "command": [],
             "msg_port": msg_port,
@@ -927,6 +961,7 @@ class SolveJobManager:
                 "allow_submit": allow_submit,
                 "login": login,
                 "coordinator": coordinator if mode != "single" else "",
+                "initial_hypotheses": [str(h).strip() for h in (initial_hypotheses or []) if str(h).strip()],
             },
             "started_at": time.time(),
             "ended_at": None,
@@ -1323,11 +1358,15 @@ class SolveJobManager:
         guidance: str,
         *,
         sender: str = "coordinator",
+        challenge: str = "",
+        target_agent: str = "",
     ) -> dict[str, Any]:
         """Deliver real-time mid-run corrective guidance into a running UnifiedSolver's inbox."""
         clean_msg = guidance.strip()
         if not clean_msg:
             return {"ok": False, "message": "指导内容不能为空"}
+        clean_challenge = challenge.strip()
+        clean_agent = target_agent.strip()
         live = self._jobs.get(run_id)
         row = live.meta if live else self.store.get_solve_job(run_id)
         if not row:
@@ -1336,29 +1375,48 @@ class SolveJobManager:
             return {"ok": False, "message": f"任务 {run_id} 已结束（status={row.get('status')}），无法注入中途指导"}
         inbox_path = self.repo_root / ".runtime" / "solver_guidance" / f"{run_id}.jsonl"
         inbox_path.parent.mkdir(parents=True, exist_ok=True)
-        rec = {
+        rec: dict[str, Any] = {
             "id": uuid.uuid4().hex[:10],
             "ts": time.time(),
             "sender": sender,
             "message": clean_msg,
         }
+        if clean_challenge:
+            rec["challenge"] = clean_challenge
+        if clean_agent:
+            rec["target_agent"] = clean_agent
         with inbox_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        scope_parts = [p for p in (clean_challenge, clean_agent) if p]
+        scope_tag = f" ({' / '.join(scope_parts)})" if scope_parts else ""
         live.emit(
             "log",
-            {"line": f"[COORDINATOR → SOLVER 实时纠偏指导] {clean_msg[:300]}"},
+            {"line": f"[COORDINATOR → SOLVER 实时纠偏指导{scope_tag}] {clean_msg[:300]}"},
         )
         live.emit(
             "solver_event",
             {
                 "ts": rec["ts"],
                 "run_id": run_id,
-                "challenge": str(live.meta.get("challenge") or ""),
+                "challenge": clean_challenge or str(live.meta.get("challenge") or ""),
+                "agent": clean_agent,
                 "event": "coordinator_guidance",
-                "data": {"sender": sender, "message": clean_msg},
+                "data": {
+                    "sender": sender,
+                    "message": clean_msg,
+                    "challenge": clean_challenge,
+                    "target_agent": clean_agent,
+                },
             },
         )
-        return {"ok": True, "run_id": run_id, "guidance_id": rec["id"], "delivered": True}
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "guidance_id": rec["id"],
+            "challenge": clean_challenge,
+            "target_agent": clean_agent,
+            "delivered": True,
+        }
 
     async def send_operator_message(self, run_id: str, message: str) -> dict[str, Any]:
         live = self._jobs.get(run_id)

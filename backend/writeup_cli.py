@@ -455,32 +455,42 @@ async def run_backfill(
     challenge_names: tuple[str, ...] = (),
     upgrade_format: bool = False,
 ) -> tuple[int, list[str]]:
-    # Merge UI-managed credentials into Settings so Web UI backfill works without .env
+    # Overlay live UI-managed credentials onto Settings instance without mutating global os.environ
+    settings = Settings()
     norm_spec_fn: Any = None
     try:
-        from backend.web.env_config import build_subprocess_env
+        from backend.web.env_config import SOLVER_ENV_KEY, build_subprocess_env
+        from backend.web.llm_brain import load_brain_config
         from backend.web.runtime_settings import normalize_solver_model_spec
         from backend.web.store import WebUIStore
 
         norm_spec_fn = normalize_solver_model_spec
-        ui_env = build_subprocess_env(WebUIStore())
-        for env_k in (
-            "DEEPSEEK_API_KEY",
-            "DEEPSEEK_BASE_URL",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "API_KEY",
-            "BASE_URL",
-            "MODEL_NAME",
-            "WRITEUP_MODEL_SPEC",
-        ):
-            if ui_env.get(env_k) and not os.environ.get(env_k):
-                os.environ[env_k] = ui_env[env_k]
+        ui_store = WebUIStore()
+        has_ui_cfg = bool(
+            ui_store.get_setting(SOLVER_ENV_KEY) or load_brain_config(ui_store).is_configured()
+        )
+        ui_env = build_subprocess_env(ui_store)
+        env_to_attr = {
+            "DEEPSEEK_API_KEY": "deepseek_api_key",
+            "DEEPSEEK_BASE_URL": "deepseek_base_url",
+            "OPENAI_API_KEY": "openai_api_key",
+            "ANTHROPIC_API_KEY": "anthropic_api_key",
+            "GEMINI_API_KEY": "gemini_api_key",
+            "API_KEY": "api_key",
+            "BASE_URL": "base_url",
+            "MODEL_NAME": "model_name",
+            "WRITEUP_MODEL_SPEC": "writeup_model_spec",
+        }
+        for env_k, attr_name in env_to_attr.items():
+            # Explicit OS env var wins if present at call time; otherwise fresh UI config overlays Settings cleanly
+            if os.environ.get(env_k):
+                continue
+            ui_val = str(ui_env.get(env_k) or "").strip()
+            if ui_val and (has_ui_cfg or not getattr(settings, attr_name, "")):
+                setattr(settings, attr_name, ui_val)
     except Exception:
         pass
 
-    settings = Settings()
     settings.challenge_run_id = run_id
     if model_spec:
         settings.writeup_model_spec = model_spec

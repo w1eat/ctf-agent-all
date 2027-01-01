@@ -654,7 +654,18 @@ class LLMBrainClient:
         low_model = self.config.model.lower()
         want_stream = on_delta is not None
 
-        def _build_body(include_images: bool, stream_mode: bool) -> dict[str, Any]:
+        eff_norm = str(reasoning_effort or "").strip().lower()
+        openai_effort = (
+            "high"
+            if eff_norm == "max"
+            else (eff_norm if eff_norm in {"low", "medium", "high"} else "")
+        )
+
+        def _build_body(
+            include_images: bool,
+            stream_mode: bool,
+            include_effort: bool = True,
+        ) -> dict[str, Any]:
             uses_completion_tokens = any(
                 low_model.startswith(p) for p in ("o1", "o3", "o4", "gpt-5")
             )
@@ -664,6 +675,8 @@ class LLMBrainClient:
             }
             if uses_completion_tokens:
                 b["max_completion_tokens"] = self.config.max_tokens
+                if include_effort and openai_effort:
+                    b["reasoning_effort"] = openai_effort
             else:
                 b["max_tokens"] = self.config.max_tokens
             if stream_mode:
@@ -695,12 +708,12 @@ class LLMBrainClient:
                     async with client.stream("POST", url, headers=headers, json=body) as sresp:
                         if sresp.status_code == 400:
                             await sresp.aread()
-                            # First retry non-streaming WITH images (many relays reject stream_options, not images)
-                            body = _build_body(include_images=has_images, stream_mode=False)
+                            # First retry non-streaming WITH images (many relays reject stream_options or reasoning_effort)
+                            body = _build_body(include_images=has_images, stream_mode=False, include_effort=False)
                             resp = await client.post(url, headers=headers, json=body)
                             if resp.status_code == 400 and has_images:
                                 vision_dropped = True
-                                body = _build_body(include_images=False, stream_mode=False)
+                                body = _build_body(include_images=False, stream_mode=False, include_effort=False)
                                 resp = await client.post(url, headers=headers, json=body)
                         elif sresp.status_code >= 400:
                             err_txt = (await sresp.aread()).decode("utf-8", errors="replace")
@@ -808,9 +821,12 @@ class LLMBrainClient:
                 else:
                     body = _build_body(include_images=has_images, stream_mode=False)
                     resp = await client.post(url, headers=headers, json=body)
+                    if resp.status_code == 400 and "reasoning_effort" in body:
+                        body = _build_body(include_images=has_images, stream_mode=False, include_effort=False)
+                        resp = await client.post(url, headers=headers, json=body)
                     if resp.status_code == 400 and has_images:
                         vision_dropped = True
-                        body = _build_body(include_images=False, stream_mode=False)
+                        body = _build_body(include_images=False, stream_mode=False, include_effort=False)
                         resp = await client.post(url, headers=headers, json=body)
 
             assert resp is not None

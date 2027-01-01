@@ -38,3 +38,16 @@ jobs:
         run: >
           uv run --no-sync python -B -m unittest discover
           -s plugins/ctf-agent-solver/skills/ctf-agent-solver/tests -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Type-check and build frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build

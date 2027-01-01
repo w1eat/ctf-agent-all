@@ -137,6 +137,8 @@ TEAM_ROLE_DEFS: dict[str, dict[str, Any]] = {
             "list_solve_jobs",
             "wait_for_solve_jobs",
             "get_solve_job_logs",
+            "inspect_solver_transcript",
+            "guide_solve_job",
             "send_coordinator_message",
             "confirm_platform_login",
             "stop_solve_job",
@@ -164,6 +166,7 @@ TEAM_ROLE_DEFS: dict[str, dict[str, Any]] = {
             "read_challenge_file",
             "list_solve_jobs",
             "get_solve_job_logs",
+            "inspect_solver_transcript",
             "audit_writeups",
             "backfill_writeups",
             "list_knowledge_inbox",
@@ -199,7 +202,7 @@ PARALLEL_SUBAGENT_DEFS: list[dict[str, Any]] = [
         "role": "parallel_3",
         "title": "⚡ 并发巡检 #3 · 运行任务、日志与环境核查",
         "max_steps": 10,
-        "tools": {"list_solve_jobs", "get_solve_job_logs", "inspect_recent_traces", "inspect_solver_mcp", "audit_writeups", "list_agents"},
+        "tools": {"list_solve_jobs", "get_solve_job_logs", "inspect_solver_transcript", "inspect_recent_traces", "inspect_solver_mcp", "audit_writeups", "list_agents"},
         "instruction": "你是并发巡检模式中的【只读巡检子代理 #3】，专注检查活动求解任务、最近 Trace、题解审计与可用 Agent / MCP 工具链（2–5 步内输出简报）。注意：你是只读巡检角色，主协调器在标准/Team 模式下具备完整 http/shell/swarm 工具，切勿误报会话被裁剪为只读。",
     },
 ]
@@ -212,6 +215,18 @@ _ACTIVE_STEER_EVENT: contextvars.ContextVar[asyncio.Event | None] = contextvars.
 )
 _ACTIVE_THREAD_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
     "_ctco_active_thread_id", default=""
+)
+_ACTIVE_APPROVAL_BROKER: contextvars.ContextVar[ApprovalBroker | None] = contextvars.ContextVar(
+    "_ctco_active_approval_broker", default=None
+)
+_ACTIVE_SETTINGS: contextvars.ContextVar[AgentRuntimeSettings | None] = contextvars.ContextVar(
+    "_ctco_active_runtime_settings", default=None
+)
+_ACTIVE_USAGE_ACC: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_ctco_active_usage_acc", default=None
+)
+_ACTIVE_SUBAGENT_EVENT_QUEUE: contextvars.ContextVar[asyncio.Queue[dict[str, Any] | None] | None] = (
+    contextvars.ContextVar("_ctco_active_subagent_event_queue", default=None)
 )
 
 
@@ -691,7 +706,7 @@ class CtfOperatorChatAgent:
         profile = self.store.get_agent(agent_id)
         if not profile:
             raise ValueError(f"未找到 Agent: {agent_id}")
-        settings = load_runtime_settings(self.store)
+        settings = _ACTIVE_SETTINGS.get() or load_runtime_settings(self.store)
         brain_cfg = self._brain_for_agent(profile)
         if not brain_cfg.is_configured():
             raise RuntimeError("大脑模型未配置，无法执行子 Agent 委派")
@@ -709,6 +724,9 @@ class CtfOperatorChatAgent:
         allowed = resolve_allowed_tools_for_agent(profile)
         if allowed is not None:
             allowed = allowed - {"delegate_to_agent"}
+        if canonical_agent_mode(settings.agent_mode) == "plan":
+            base_sub_tools = set(allowed) if allowed is not None else set(TOOL_LABELS.keys())
+            allowed = base_sub_tools - APPROVAL_GATED_TOOLS - {"delegate_to_agent", "guide_solve_job"}
         tool_schemas = sub_registry.get_tool_schemas(settings=settings, allowed_names=allowed)
         sys_prompt = self._build_system_prompt(settings, agent_profile=profile)
         parent_tid = _ACTIVE_THREAD_ID.get()
@@ -723,12 +741,84 @@ class CtfOperatorChatAgent:
         reply = ""
         steps = 0
         cancel_ev = _ACTIVE_CANCEL_EVENT.get()
+        approval_broker = _ACTIVE_APPROVAL_BROKER.get()
+        parent_usage_acc = _ACTIVE_USAGE_ACC.get()
+        sub_ev_q = _ACTIVE_SUBAGENT_EVENT_QUEUE.get()
+        fallback_policy_checker = ApprovalBroker()
+        sub_usage: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "cached_prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+        }
+
+        async def _record_sub_usage(raw_usage: dict[str, Any] | None) -> None:
+            if not raw_usage:
+                return
+            pt = int(raw_usage.get("prompt_tokens") or 0)
+            cpt = int(raw_usage.get("cached_prompt_tokens") or 0)
+            ct = int(raw_usage.get("completion_tokens") or 0)
+            cost = float(
+                raw_usage.get("estimated_cost_usd")
+                or estimate_cost_usd(
+                    brain_cfg.model,
+                    pt,
+                    ct,
+                    brain_cfg.is_local_endpoint(),
+                    cached_prompt_tokens=cpt,
+                )
+            )
+            sub_usage["prompt_tokens"] += pt
+            sub_usage["cached_prompt_tokens"] += cpt
+            sub_usage["completion_tokens"] += ct
+            sub_usage["total_tokens"] = sub_usage["prompt_tokens"] + sub_usage["completion_tokens"]
+            sub_usage["estimated_cost_usd"] = round(sub_usage["estimated_cost_usd"] + cost, 6)
+            if parent_usage_acc is not None:
+                parent_usage_acc["prompt_tokens"] = int(parent_usage_acc.get("prompt_tokens") or 0) + pt
+                parent_usage_acc["cached_prompt_tokens"] = int(parent_usage_acc.get("cached_prompt_tokens") or 0) + cpt
+                parent_usage_acc["completion_tokens"] = int(parent_usage_acc.get("completion_tokens") or 0) + ct
+                parent_usage_acc["total_tokens"] = (
+                    parent_usage_acc["prompt_tokens"] + parent_usage_acc["completion_tokens"]
+                )
+                parent_usage_acc["cache_hit_pct"] = round(
+                    (parent_usage_acc["cached_prompt_tokens"] / max(parent_usage_acc["prompt_tokens"], 1)) * 100.0,
+                    1,
+                )
+                parent_usage_acc["estimated_cost_usd"] = round(
+                    float(parent_usage_acc.get("estimated_cost_usd") or 0.0) + cost,
+                    6,
+                )
+                if sub_ev_q is not None:
+                    await sub_ev_q.put({"event": "usage_update", "data": dict(parent_usage_acc)})
+
+        async def _complete_with_retry(active_tools: list[dict[str, Any]]) -> Any:
+            eff = profile.get("reasoning_effort") or settings.reasoning_effort
+            r = await brain.complete(
+                system_prompt=sys_prompt,
+                messages=msgs,
+                tools=active_tools,
+                reasoning_effort=eff,
+            )
+            if r.raw_error and settings.auto_retry_on_error and any(
+                k in r.raw_error for k in ("429", "502", "503", "504", "timeout", "Connection")
+            ):
+                await asyncio.sleep(1.0)
+                r = await brain.complete(
+                    system_prompt=sys_prompt,
+                    messages=msgs,
+                    tools=active_tools,
+                    reasoning_effort=eff,
+                )
+            return r
+
         sub_hooks = CoordinatorHooks(
             store=self.store, job_manager=self.job_manager, thread_id=parent_tid
         )
         sub_ctx_window = get_context_window(brain_cfg.model, brain_cfg.is_local_endpoint())
         sub_max_steps = max(3, int(settings.max_steps_subagent))
         loop_detector = LoopDetector(window=12, warn_threshold=3)
+        last_sub_prompt_tokens = 0
         for step in range(1, sub_max_steps + 1):
             if cancel_ev and cancel_ev.is_set():
                 reply = "子 Agent 已随主任务停止信号中止。"
@@ -736,15 +826,11 @@ class CtfOperatorChatAgent:
             _compact_working_messages(
                 msgs,
                 context_window=sub_ctx_window,
+                latest_prompt_tokens=last_sub_prompt_tokens,
                 threshold_pct=settings.auto_compact_threshold_pct,
             )
             steps = step
-            llm_coro = brain.complete(
-                system_prompt=sys_prompt,
-                messages=msgs,
-                tools=tool_schemas,
-                reasoning_effort=profile.get("reasoning_effort") or settings.reasoning_effort,
-            )
+            llm_coro = _complete_with_retry(tool_schemas)
             if cancel_ev is not None:
                 lt = asyncio.create_task(llm_coro)
                 cw = asyncio.create_task(cancel_ev.wait())
@@ -759,8 +845,11 @@ class CtfOperatorChatAgent:
                 resp = lt.result()
             else:
                 resp = await llm_coro
+            if resp.usage:
+                last_sub_prompt_tokens = int(resp.usage.get("prompt_tokens") or 0)
+                await _record_sub_usage(resp.usage)
             if resp.raw_error:
-                return {"ok": False, "agent_id": agent_id, "error": resp.raw_error}
+                return {"ok": False, "agent_id": agent_id, "error": resp.raw_error, "usage": sub_usage}
             if resp.tool_calls:
                 asst_entry: dict[str, Any] = {
                     "role": "assistant",
@@ -773,33 +862,138 @@ class CtfOperatorChatAgent:
                 for tc in resp.tool_calls:
                     if cancel_ev and cancel_ev.is_set():
                         break
-                    ok_hook, hook_reason, hook_args = await sub_hooks.pre_tool_use(tc.name, dict(tc.arguments))
-                    exec_args = hook_args if hook_args is not None else tc.arguments
-                    if not ok_hook:
-                        res: dict[str, Any] = {
-                            "ok": False,
-                            "blocked_by_hook": True,
-                            "error": hook_reason or "被安全护栏拦截",
-                            "duration_ms": 0.0,
-                        }
-                    elif cancel_ev is not None:
-                        et = asyncio.create_task(
-                            sub_registry.execute(name=tc.name, arguments=exec_args, settings=settings)
-                        )
-                        cw2 = asyncio.create_task(cancel_ev.wait())
-                        done_e, _ = await asyncio.wait({et, cw2}, return_when=asyncio.FIRST_COMPLETED)
-                        if cw2 in done_e and et not in done_e:
-                            et.cancel()
-                            with contextlib.suppress(BaseException):
-                                await asyncio.wait_for(et, timeout=1.5)
-                            res = {"ok": False, "cancelled": True, "error": "子 Agent 操作已中止", "duration_ms": 0.0}
-                        else:
-                            cw2.cancel()
-                            res = et.result()
+                    label = TOOL_LABELS.get(tc.name, tc.name)
+                    denied_by_approval = False
+                    deny_res: dict[str, Any] | None = None
+                    if approval_broker is not None:
+                        async with approval_broker.lock:
+                            if cancel_ev and cancel_ev.is_set():
+                                break
+                            need_ap, scope_key, ap_reason = approval_broker.check_needed(
+                                tool_name=tc.name, settings=settings
+                            )
+                            if need_ap:
+                                if sub_ev_q is None:
+                                    denied_by_approval = True
+                                    deny_msg = (
+                                        f"子 Agent `{profile['name']}` 执行 `{label}` ({tc.name}) 需人工审批，"
+                                        "但当前无交互审批流，已按安全策略拒绝。"
+                                    )
+                                    deny_res = {
+                                        "ok": False,
+                                        "denied_by_user": True,
+                                        "error": deny_msg,
+                                        "duration_ms": 0.0,
+                                    }
+                                else:
+                                    ap_id = new_id("apr")
+                                    ap_ev = approval_broker.create_request(
+                                        approval_id=ap_id, scope_key=scope_key
+                                    )
+                                    waiters: set[asyncio.Task[Any]] = set()
+                                    try:
+                                        await sub_ev_q.put(
+                                            {
+                                                "event": "approval_required",
+                                                "data": {
+                                                    "approval_id": ap_id,
+                                                    "thread_id": parent_tid,
+                                                    "call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "label": f"[子代理:{profile['name']}] {label}",
+                                                    "scope_key": scope_key,
+                                                    "arguments": tc.arguments,
+                                                    "reason": f"[委派子代理 `{profile['name']}`] {ap_reason}",
+                                                },
+                                            }
+                                        )
+                                        waiters = {asyncio.create_task(ap_ev.wait())}
+                                        if cancel_ev is not None:
+                                            waiters.add(asyncio.create_task(cancel_ev.wait()))
+                                        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                                    finally:
+                                        for pw in waiters:
+                                            if not pw.done():
+                                                pw.cancel()
+                                        slot = approval_broker.pending.pop(
+                                            ap_id, {"decision": "deny", "reason": "cancelled"}
+                                        )
+                                    if cancel_ev and cancel_ev.is_set():
+                                        break
+                                    decision = str(slot["decision"])
+                                    await sub_ev_q.put(
+                                        {
+                                            "event": "approval_resolved",
+                                            "data": {
+                                                "approval_id": ap_id,
+                                                "decision": decision,
+                                                "reason": slot.get("reason", ""),
+                                            },
+                                        }
+                                    )
+                                    if decision == "deny":
+                                        denied_by_approval = True
+                                        deny_msg = (
+                                            f"用户拒绝子 Agent `{profile['name']}` 执行 `{label}`"
+                                            f"（{slot.get('reason') or '人工审批未通过'}）。"
+                                        )
+                                        deny_res = {
+                                            "ok": False,
+                                            "denied_by_user": True,
+                                            "error": deny_msg,
+                                            "duration_ms": 0.0,
+                                        }
                     else:
-                        res = await sub_registry.execute(
-                            name=tc.name, arguments=exec_args, settings=settings
+                        need_ap, _, _ = fallback_policy_checker.check_needed(
+                            tool_name=tc.name, settings=settings
                         )
+                        if need_ap:
+                            denied_by_approval = True
+                            deny_msg = (
+                                f"当前审批策略 `{settings.approval_policy}` 要求人工确认 `{label}` ({tc.name})，"
+                                f"子 Agent `{profile['name']}` 在无审批上下文中不得越权执行。"
+                            )
+                            deny_res = {
+                                "ok": False,
+                                "denied_by_user": True,
+                                "error": deny_msg,
+                                "duration_ms": 0.0,
+                            }
+
+                    if denied_by_approval and deny_res is not None:
+                        res = deny_res
+                        ok_hook = False
+                        exec_args = tc.arguments
+                    else:
+                        ok_hook, hook_reason, hook_args = await sub_hooks.pre_tool_use(
+                            tc.name, dict(tc.arguments)
+                        )
+                        exec_args = hook_args if hook_args is not None else tc.arguments
+                        if not ok_hook:
+                            res = {
+                                "ok": False,
+                                "blocked_by_hook": True,
+                                "error": hook_reason or "被安全护栏拦截",
+                                "duration_ms": 0.0,
+                            }
+                        elif cancel_ev is not None:
+                            et = asyncio.create_task(
+                                sub_registry.execute(name=tc.name, arguments=exec_args, settings=settings)
+                            )
+                            cw2 = asyncio.create_task(cancel_ev.wait())
+                            done_e, _ = await asyncio.wait({et, cw2}, return_when=asyncio.FIRST_COMPLETED)
+                            if cw2 in done_e and et not in done_e:
+                                et.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await asyncio.wait_for(et, timeout=1.5)
+                                res = {"ok": False, "cancelled": True, "error": "子 Agent 操作已中止", "duration_ms": 0.0}
+                            else:
+                                cw2.cancel()
+                                res = et.result()
+                        else:
+                            res = await sub_registry.execute(
+                                name=tc.name, arguments=exec_args, settings=settings
+                            )
                     tool_recaps.append(f"{tc.name}: {_summarize_tool_result(tc.name, res)}")
                     out_text = _format_tool_output_with_spill(
                         res,
@@ -837,12 +1031,9 @@ class CtfOperatorChatAgent:
                     "content": "已达子 Agent 步数上限，请立即停止调用工具，总结你的实测结果、关键发现与下一步建议。",
                 }
             )
-            wrap = await brain.complete(
-                system_prompt=sys_prompt,
-                messages=msgs,
-                tools=[],
-                reasoning_effort=profile.get("reasoning_effort") or settings.reasoning_effort,
-            )
+            wrap = await _complete_with_retry([])
+            if wrap.usage:
+                await _record_sub_usage(wrap.usage)
             if not wrap.raw_error and wrap.content.strip():
                 reply = wrap.content.strip()
         return {
@@ -853,6 +1044,7 @@ class CtfOperatorChatAgent:
             "steps": steps,
             "tool_calls": len(tool_recaps),
             "tools_summary": tool_recaps[-30:],
+            "usage": sub_usage,
             "response": reply[:8000],
         }
 
@@ -871,7 +1063,7 @@ class CtfOperatorChatAgent:
             lines.append(
                 "- **【当前模式：难题多路攻坚模式 (Swarm Race)】**：\n"
                 "  1. 先用 1–3 步快速完成【规划审阅】（读题/查日志/查离线知识库 + `load_ctf_skill`），明确列出 2–3 条相互独立的攻击假设；\n"
-                "  2. 调用 `start_solve_job(mode=\"single\", challenge=..., models=[...至少 2 个不同模型或并发实例...])` 启动多路 Docker UnifiedSolver 并行竞速，必要时配合 `guide_solve_job` 给运行中求解器分配不同验证方向；\n"
+                "  2. 调用 `start_solve_job(mode=\"single\", challenge=..., models=[...], initial_hypotheses=[...与各并发实例一一对应的正交攻击假设...])` 启动多路 Docker UnifiedSolver 第 0 步正交分流竞速；遇到卡点时先用 `inspect_solver_transcript` 诊断具体工具输出，再用 `guide_solve_job(target_agent=...)` 精准纠偏；\n"
                 "  3. 用 `wait_for_solve_jobs` 监听结果，任意一路拿到已核验 Flag 立即提交并 `stop_solve_job` 止损释放资源。"
             )
         else:
@@ -1717,22 +1909,52 @@ class CtfOperatorChatAgent:
                             "duration_ms": 0.0,
                         }
                     else:
-                        if cancel_event is not None:
-                            exec_task = asyncio.create_task(
-                                self.registry.execute(
-                                    name=tc.name, arguments=exec_args, settings=settings
+                        sub_ev_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+                        sub_q_token = _ACTIVE_SUBAGENT_EVENT_QUEUE.set(sub_ev_q)
+                        sub_broker_token = _ACTIVE_APPROVAL_BROKER.set(approval_broker)
+                        sub_settings_token = _ACTIVE_SETTINGS.set(settings)
+                        sub_usage_token = _ACTIVE_USAGE_ACC.set(usage_acc)
+
+                        async def _exec_with_sub_queue(
+                            _name: str = tc.name,
+                            _args: dict[str, Any] = exec_args,
+                            _q: asyncio.Queue[dict[str, Any] | None] = sub_ev_q,
+                        ) -> dict[str, Any]:
+                            try:
+                                return await self.registry.execute(
+                                    name=_name, arguments=_args, settings=settings
                                 )
-                            )
-                            c_wait = asyncio.create_task(cancel_event.wait())
-                            done_t, _ = await asyncio.wait(
-                                {exec_task, c_wait}, return_when=asyncio.FIRST_COMPLETED
-                            )
-                            if c_wait in done_t and exec_task not in done_t:
-                                exec_task.cancel()
-                                try:
-                                    await asyncio.wait_for(exec_task, timeout=1.5)
-                                except BaseException:
-                                    pass
+                            finally:
+                                await _q.put(None)
+
+                        try:
+                            exec_task = asyncio.create_task(_exec_with_sub_queue())
+                            c_wait = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+                            cancelled_mid_tool = False
+                            while True:
+                                q_get = asyncio.create_task(sub_ev_q.get())
+                                wait_set_t: set[asyncio.Task[Any]] = {q_get}
+                                if c_wait is not None:
+                                    wait_set_t.add(c_wait)
+                                done_t, _ = await asyncio.wait(
+                                    wait_set_t, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if c_wait is not None and c_wait in done_t and q_get not in done_t:
+                                    q_get.cancel()
+                                    exec_task.cancel()
+                                    cancelled_mid_tool = True
+                                    try:
+                                        await asyncio.wait_for(exec_task, timeout=1.5)
+                                    except BaseException:
+                                        pass
+                                    break
+                                sub_ev = q_get.result()
+                                if sub_ev is None:
+                                    break
+                                yield sub_ev
+                            if c_wait is not None and not c_wait.done():
+                                c_wait.cancel()
+                            if cancelled_mid_tool:
                                 tool_res = {
                                     "ok": False,
                                     "cancelled": True,
@@ -1740,12 +1962,12 @@ class CtfOperatorChatAgent:
                                     "duration_ms": 0.0,
                                 }
                             else:
-                                c_wait.cancel()
-                                tool_res = exec_task.result()
-                        else:
-                            tool_res = await self.registry.execute(
-                                name=tc.name, arguments=exec_args, settings=settings
-                            )
+                                tool_res = await exec_task
+                        finally:
+                            _ACTIVE_USAGE_ACC.reset(sub_usage_token)
+                            _ACTIVE_SETTINGS.reset(sub_settings_token)
+                            _ACTIVE_APPROVAL_BROKER.reset(sub_broker_token)
+                            _ACTIVE_SUBAGENT_EVENT_QUEUE.reset(sub_q_token)
                     summary = _summarize_tool_result(tc.name, tool_res)
                     ev_record = {
                         "call_id": tc.id,
@@ -2060,6 +2282,9 @@ class CtfOperatorChatAgent:
         cancel_token = _ACTIVE_CANCEL_EVENT.set(cancel_event)
         steer_token = _ACTIVE_STEER_EVENT.set(steer_event)
         thread_token = _ACTIVE_THREAD_ID.set(thread_id)
+        broker_token = _ACTIVE_APPROVAL_BROKER.set(approval_broker)
+        settings_token = _ACTIVE_SETTINGS.set(settings)
+        usage_token = _ACTIVE_USAGE_ACC.set(usage_acc)
         effective_mode = canonical_agent_mode(settings.agent_mode)
         effective_allowed_tools = agent_allowed_tools
         if effective_mode == "plan":
@@ -2371,6 +2596,9 @@ class CtfOperatorChatAgent:
                         else:
                             yield ev
         finally:
+            _ACTIVE_USAGE_ACC.reset(usage_token)
+            _ACTIVE_SETTINGS.reset(settings_token)
+            _ACTIVE_APPROVAL_BROKER.reset(broker_token)
             _ACTIVE_THREAD_ID.reset(thread_token)
             _ACTIVE_STEER_EVENT.reset(steer_token)
             _ACTIVE_CANCEL_EVENT.reset(cancel_token)

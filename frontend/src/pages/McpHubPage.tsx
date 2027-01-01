@@ -19,6 +19,66 @@ interface Props {
   onOpenJobLog: (runId: string) => void;
 }
 
+/**
+ * Parse stdio MCP command arguments while preserving quoted paths with spaces
+ * and Windows backslashes (e.g. "E:\\MCP\\IDA Professional 9.3\\ida_mcp.py" --port 8744),
+ * as well as optional JSON array input.
+ */
+export function parseMcpArgs(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v)).filter((s) => s.length > 0);
+      }
+    } catch {
+      // Fall through to quote-aware tokenizer
+    }
+  }
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let tokenStarted = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < trimmed.length && trimmed[i + 1] === quote) {
+        cur += quote;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      tokenStarted = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      tokenStarted = true;
+    } else if (/\s/.test(ch)) {
+      if (tokenStarted) {
+        tokens.push(cur);
+        cur = '';
+        tokenStarted = false;
+      }
+    } else {
+      cur += ch;
+      tokenStarted = true;
+    }
+  }
+  if (tokenStarted) {
+    tokens.push(cur);
+  }
+  return tokens;
+}
+
+function formatMcpArgs(args: string[]): string {
+  return (args || [])
+    .map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg))
+    .join(' ');
+}
+
 export function McpHubPage({ historicalRuns, onAskAgent, onOpenJobLog }: Props) {
   const [mcpData, setMcpData] = useState<any>(null);
   const [auditRows, setAuditRows] = useState<any[]>([]);
@@ -78,10 +138,7 @@ export function McpHubPage({ historicalRuns, onAskAgent, onOpenJobLog }: Props) 
           ? { url: srvUrl.trim() }
           : {
               command: srvCmd.trim(),
-              args: srvArgs
-                .split(/\s+/)
-                .map((s) => s.trim())
-                .filter(Boolean),
+              args: parseMcpArgs(srvArgs),
             };
       await api.upsertMcpServer(srvName.trim(), spec);
       setMcpFeedback({ ok: true, text: `已保存 MCP 服务「${srvName.trim()}」` });
@@ -196,7 +253,7 @@ export function McpHubPage({ historicalRuns, onAskAgent, onOpenJobLog }: Props) 
                     </button>
                   </div>
                   <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontFamily: 'monospace' }}>
-                    {spec.url || `${spec.command} ${(spec.args || []).join(' ')}`}
+                    {spec.url || `${spec.command} ${formatMcpArgs(spec.args || [])}`}
                   </div>
                 </div>
               ))}

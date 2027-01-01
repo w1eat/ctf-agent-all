@@ -23,9 +23,18 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
     is_flag=True,
     help="Allow run_shell/write_workspace_file when binding to a non-loopback host (unsafe on untrusted networks)",
 )
-def main(host: str, port: int, open_browser: bool, allow_remote_exec: bool) -> None:
+@click.option(
+    "--ui-token",
+    default="",
+    help="Require access token on all /api/* requests (can also be set via CTCO_UI_TOKEN)",
+)
+def main(host: str, port: int, open_browser: bool, allow_remote_exec: bool, ui_token: str) -> None:
     """Start the CTCO conversational Web UI & coordinator control plane."""
-    if host.strip().lower() not in _LOOPBACK_HOSTS and not allow_remote_exec:
+    if ui_token.strip():
+        os.environ["CTCO_UI_TOKEN"] = ui_token.strip()
+    active_token = os.environ.get("CTCO_UI_TOKEN", "").strip()
+    is_remote_bind = host.strip().lower() not in _LOOPBACK_HOSTS
+    if is_remote_bind and not allow_remote_exec:
         os.environ["CTCO_DISABLE_LOCAL_EXEC"] = "1"
         console.print(
             "[yellow]安全保护：非本机监听模式已自动禁用 run_shell / write_workspace_file"
@@ -33,10 +42,15 @@ def main(host: str, port: int, open_browser: bool, allow_remote_exec: bool) -> N
         )
     else:
         os.environ.pop("CTCO_DISABLE_LOCAL_EXEC", None)
+    if is_remote_bind and not active_token:
+        console.print(
+            "[yellow]安全提示：当前监听在非本机地址且未配置 CTCO_UI_TOKEN / --ui-token，"
+            "建议在局域网联调时启用访问口令保护。[/yellow]"
+        )
     url = f"http://{host}:{port}"
     console.print(f"[bold cyan]CTCO Web UI[/bold cyan] starting on [green]{url}[/green]")
     if open_browser:
-        webbrowser.open(url)
+        webbrowser.open(f"{url}?token={active_token}" if active_token else url)
     uvicorn.run("backend.web.app:create_app", factory=True, host=host, port=port, reload=False)
 
 

@@ -94,6 +94,7 @@ class ChallengeSwarm:
     cost_tracker: CostTracker
     settings: Settings
     model_specs: list[str] = field(default_factory=lambda: list(DEFAULT_MODELS))
+    initial_hypotheses: list[str] = field(default_factory=list)
     no_submit: bool = False
     coordinator_inbox: asyncio.Queue | None = None
     coordination: CoordinatorRequestBroker | None = None
@@ -396,6 +397,10 @@ class ChallengeSwarm:
         solver.agent_roster = "\n".join(
             f"- {item}: {self.agent_roles.get(item, 'agent')}" for item in self._main_agent_ids
         )
+        if agent_id in self._main_agent_ids and self.initial_hypotheses:
+            idx = self._main_agent_ids.index(agent_id)
+            if idx < len(self.initial_hypotheses) and str(self.initial_hypotheses[idx]).strip():
+                solver.assigned_hypothesis = str(self.initial_hypotheses[idx]).strip()[:1500]
         callbacks = {
             "submit_fn": lambda flag: self.try_submit_flag(flag, solver.model_spec),
             "rejection_fn": self.record_rejected_candidate,

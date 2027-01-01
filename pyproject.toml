@@ -12,6 +12,7 @@ dependencies = [
     "claude-agent-sdk==0.2.156",
     "mcp>=2.2.0",
     "httpx",
+    "httpx2",
     "starlette",
     "uvicorn",
     "pyyaml",
