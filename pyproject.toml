@@ -60,6 +60,26 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["backend"]
 
+[tool.hatch.build.targets.sdist]
+include = [
+    "/backend",
+    "/frontend/index.html",
+    "/frontend/package.json",
+    "/frontend/package-lock.json",
+    "/frontend/tsconfig.json",
+    "/frontend/vite.config.ts",
+    "/frontend/src",
+    "/knowledge",
+    "/plugins",
+    "/tools",
+    "/docs",
+    "/run.bat",
+    "/run.sh",
+    "/README.md",
+    "/pyproject.toml",
+    "/uv.lock",
+]
+
 [tool.ruff]
 target-version = "py314"
 line-length = 100

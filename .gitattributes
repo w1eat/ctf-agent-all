@@ -1,3 +1,7 @@
+# Keep shell scripts LF and Windows batch scripts CRLF across OS checkouts.
+*.sh text eol=lf
+*.bat text eol=crlf
+
 # Keep runtime snapshots and installed dependencies byte-for-byte.
 /.runtime/** -text
 /.venv/** -text

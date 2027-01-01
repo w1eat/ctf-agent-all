@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'UI-*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git tag to publish as a GitHub Release (e.g. UI-3)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Build Python wheel and sdist
+        run: |
+          mkdir -p release-assets
+          uv build --python 3.14 --out-dir release-assets
+          rm -f release-assets/.gitignore
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build CTCO frontend bundle
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Package frontend dist and checksums
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          (cd frontend/dist && zip -rq "../../release-assets/ctco-frontend-dist-${TAG}.zip" .)
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TAG_MSG="$(git tag -l --format='%(contents)' "$TAG" | sed '/^[[:space:]]*$/d' || true)"
+          {
+            if [[ -n "$TAG_MSG" ]]; then
+              echo "$TAG_MSG"
+              echo ""
+            fi
+            echo "### 附件软件包 (Release Assets)"
+            echo "- \`ctf_agent_two-*.whl\` / \`ctf_agent_two-*.tar.gz\`：Python 发行包（含 \`ctf-ui\` / \`ctf-solve\` 等命令）"
+            echo "- \`ctco-frontend-dist-${TAG}.zip\`：预编译好的 CTCO Web 控制台静态前端（解压到 \`frontend/dist/\` 即可免 Node.js 启动）"
+            echo "- \`SHA256SUMS.txt\`：所有发布文件 SHA-256 校验值"
+            echo ""
+            echo "### 一键启动"
+            echo "- Windows：运行 \`run.bat\`（或 \`run.bat --port 9000\` / \`run.bat --dev\`）"
+            echo "- Linux / macOS / WSL：运行 \`chmod +x run.sh && ./run.sh\`"
+          } > release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Release $TAG" --notes-file release_notes.md
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Release $TAG" \
+              --notes-file release_notes.md \
+              --generate-notes || \
+            gh release create "$TAG" release-assets/* \
+              --title "Release $TAG" \
+              --notes-file release_notes.md
+          fi
